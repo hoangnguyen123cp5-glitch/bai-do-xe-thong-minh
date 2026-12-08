@@ -17,3 +17,8 @@ models_ocr/user_network/
 .DS_Store
 Thumbs.db
 .vscode/
+
+# React / Vite frontend
+parkhub-web/node_modules/
+parkhub-web/dist/
+*.tsbuildinfo

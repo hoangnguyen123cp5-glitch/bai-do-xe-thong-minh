@@ -93,6 +93,17 @@ py -3.11 -m venv .venv
 
 Nếu Windows báo không mở được camera ở mọi chỉ số, kiểm tra **Settings → Privacy & security → Camera → Let desktop apps access your camera**, sau đó thử lại chế độ `--camera-only`.
 
+## Bàn điều hành Web hiện đại (Khuyên dùng — mở trên Laptop, Pi 3B hoặc Điện thoại)
+
+Khởi chạy máy chủ Web không cần cài thêm thư viện ngoài:
+
+```powershell
+cd "C:\Users\hoang\Desktop\Bãi đỗ xe"
+.\.venv\Scripts\python.exe web_bao_ve.py
+```
+
+Sau đó mở trình duyệt truy cập **`http://127.0.0.1:8080`** (hoặc địa chỉ `http://<IP-LAN>:8080` in trên terminal để mở từ điện thoại cùng Wi-Fi). Khi nối mạch USB–RS-485 thật, thêm `--port COM4` (hoặc `--port /dev/ttyUSB0` trên Pi 3B).
+
 ## Bàn điều hành trực quan cho bảo vệ (Tkinter)
 
 Mở giao diện điều hành trực quan ở chế độ **TEST mô phỏng** (không cần cắm mạch RS-485 hay webcam vẫn thử được đầy đủ sơ đồ 6 ô, mũi tên dẫn đường, 2 bảng LED, đọc ảnh biển mẫu/ảnh chọn từ máy và xử lý ngoại lệ):
@@ -142,7 +153,8 @@ Với hai mạch ESP32, cài 3 thư viện trong **Arduino IDE → Library Manag
 - `modbus_rtu.py` đóng gói khung nhị phân Modbus RTU (`FC03`, `FC04`, `FC16`, CRC-16), bảng thanh ghi 16/32-bit, driver USB–RS-485 và bộ mô phỏng ESP32.
 - `parking_controller.py` lưu lượt xe vào/ra bằng giao dịch SQLite, chọn/giữ ô theo thứ tự ưu tiên `A1, B1, A2, B2, A3, B3`, gửi lại lệnh quá hạn, tự đổi đích khi xe còn trước cổng và đối soát khởi động.
 - `dieu_phoi_bai_xe.py` kết nối luồng webcam nhận diện biển với vòng quét Modbus RTU 200 ms.
-- `giao_dien_bao_ve.py` là bàn điều hành Tkinter cho bảo vệ: xem camera/đọc ảnh, sơ đồ mặt bằng 6 ô tương tác, 2 bảng LED cổng vào/ra, nhập biển thủ công, xử lý lượt chờ kiểm tra và giả lập cảm biến để test.
+- `giao_dien_bao_ve.py` là bàn điều hành Tkinter cho bảo vệ.
+- `web_bao_ve.py` và thư mục `web_ui/` là giao diện Web SCADA hiện đại (sơ đồ 6 ô SVG động, mũi tên chỉ đường phát sáng, thanh barie xoay mở, mô phỏng màn hình OLED `#01` & LCD 1602 `#02`, tải/kéo thả ảnh biển số, quẹt thẻ RC522).
 - `firmware_esp32/esp32_modbus_gate/esp32_modbus_gate.ino` là firmware Arduino cho hai thiết bị ESP32 (`01` và `02`) trên đường RS-485.
 - `yolov8n_biensoxe.onnx` là mô hình một lớp `plate`, đầu vào cố định 224 × 224. Đặt biển đủ gần đặc biệt quan trọng ở kích thước này. SHA-256 của tệp là `28c4c12958f705ae658c6901f2e9e755a7e03f629a73c23750c7d37761af31dd`. Nếu cần tải lại, lưu tệp về cùng thư mục với tên `yolov8n_biensoxe.onnx`. [Thông tin mô hình](https://huggingface.co/neitpm/vn-plate-detection-benchmark) · [Tải đúng bản trọng số](https://huggingface.co/neitpm/vn-plate-detection-benchmark/resolve/32c17e600e7de2a8074ff19bbf642a2f7eda50ca/weights/yolov8n_edge.onnx).
 - `models_ocr` chứa các trọng số của EasyOCR. Nếu thiếu, lần chạy nhận diện đầu cần Internet để tải. [EasyOCR](https://github.com/JaidedAI/EasyOCR) · [Các phiên bản PyTorch CPU](https://pytorch.org/get-started/previous-versions/).

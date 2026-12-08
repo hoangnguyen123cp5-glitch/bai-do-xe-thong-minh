@@ -1,0 +1,74 @@
+/* ParkHub Shared Design Tokens — Light Mode Only (/guard & /admin) */
+
+:root {
+  /* Core surfaces & high-contrast ink */
+  --color-page: #faf7f8;
+  --color-surface: #ffffff;
+  --color-border: #ece6e8;
+  --color-border-strong: #cfc5c9;
+
+  --color-text-primary: #1f1a1c;
+  --color-text-secondary: #6b6266;
+
+  /* Brand accent (for /admin active selection & indicators ONLY; never /guard action buttons) */
+  --color-accent-red: #e11d48;
+
+  /* Semantic operational palette (shared, primary for /guard booth high-glare readability) */
+  --color-status-available: #16a34a;
+  --color-guard-pass: #16a34a;
+  --color-guard-reject: #dc2626;
+  --color-guard-warn: #d97706;
+
+  /* Neutral gauge & skeleton */
+  --color-ring-track: #ece6e8;
+  --color-ring-normal: #1f1a1c;
+  --color-skeleton: #efe9eb;
+
+  /* Geometry & single elevation token */
+  --radius-card: 8px;
+  --radius-pill: 9999px;
+  --shadow-nav: 0 2px 12px rgba(31, 26, 28, 0.06);
+
+  /* Typography */
+  --font-sans: "Be Vietnam Pro", system-ui, -apple-system, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Consolas, monospace;
+}
+
+@layer base {
+  html {
+    background-color: var(--color-page);
+    color: var(--color-text-primary);
+    font-family: var(--font-sans);
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+  }
+
+  body {
+    margin: 0;
+    min-height: 100vh;
+    background-color: var(--color-page);
+    color: var(--color-text-primary);
+  }
+
+  button:focus-visible,
+  a:focus-visible,
+  input:focus-visible,
+  select:focus-visible,
+  textarea:focus-visible,
+  [tabindex]:focus-visible {
+    outline: 3px solid var(--color-text-primary);
+    outline-offset: 2px;
+  }
+}
+
+.tnum {
+  font-variant-numeric: tabular-nums;
+}
+
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+.no-scrollbar {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
+}

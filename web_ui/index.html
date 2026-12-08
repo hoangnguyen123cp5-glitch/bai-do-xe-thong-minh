@@ -1,0 +1,352 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Smart Parking OS — Bàn Điều Hành Bảo Vệ 6 Ô</title>
+  <link rel="stylesheet" href="/style.css" />
+</head>
+<body>
+  <div class="bg-glow bg-glow-1"></div>
+  <div class="bg-glow bg-glow-2"></div>
+
+  <!-- Thanh trạng thái trên cùng -->
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-icon" aria-hidden="true">
+        <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2.2">
+          <rect x="3" y="3" width="18" height="18" rx="4" />
+          <path d="M9 17V7h4.2a3.3 3.3 0 0 1 0 6.6H9" stroke-linecap="round" stroke-linejoin="round" />
+        </svg>
+      </div>
+      <div>
+        <h1 class="brand-title">Smart Parking OS</h1>
+        <p class="brand-sub" id="busLabel">Đang kết nối máy chủ điều phối...</p>
+      </div>
+    </div>
+
+    <div class="topbar-metrics">
+      <div class="kpi-pill kpi-emerald" id="kpiAvailableBox">
+        <span class="kpi-label">Còn cấp được</span>
+        <strong class="kpi-value" id="kpiAvailable">-- / 6</strong>
+      </div>
+      <div class="kpi-pill kpi-blue">
+        <span class="kpi-label">Đang trong bãi</span>
+        <strong class="kpi-value" id="kpiOccupied">0 xe</strong>
+      </div>
+      <div class="auth-switch" role="group" aria-label="Chế độ xác thực cổng">
+        <button type="button" class="auth-btn active" id="btnAuthEither" data-mode="either">Linh hoạt (RFID / Biển)</button>
+        <button type="button" class="auth-btn" id="btnAuthCombined" data-mode="combined">Bắt buộc RFID + Biển</button>
+      </div>
+      <div class="heartbeat" id="heartbeatPill">
+        <span class="dot"></span>
+        <span id="heartbeatText">Trực tuyến</span>
+      </div>
+    </div>
+  </header>
+
+  <!-- Bố cục 3 cột chính -->
+  <main class="dashboard-grid">
+    <!-- Cột trái: Camera AI & Thao tác bảo vệ -->
+    <section class="col-stack">
+      <article class="card">
+        <div class="card-head">
+          <h2>Camera &amp; Nhận diện Biển số AI</h2>
+          <span class="badge badge-subtle" id="camStateBadge">Đang tắt</span>
+        </div>
+
+        <div class="cam-controls">
+          <select id="selCamIdx" title="Chỉ số webcam USB">
+            <option value="0">Cam 0</option>
+            <option value="1">Cam 1</option>
+            <option value="2">Cam 2</option>
+          </select>
+          <select id="selCamLane" title="Vị trí lắp webcam">
+            <option value="in">Cổng vào (#01)</option>
+            <option value="out">Cổng ra (#02)</option>
+          </select>
+          <button type="button" class="btn btn-primary" id="btnCamToggle">Bật Camera</button>
+        </div>
+
+        <div class="cam-stage" id="camDropZone">
+          <img id="camPreviewImg" alt="Khung hình camera" class="hidden" />
+          <div class="cam-placeholder" id="camPlaceholder">
+            <svg viewBox="0 0 24 24" width="38" height="38" fill="none" stroke="currentColor" stroke-width="1.6">
+              <path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z"/>
+              <circle cx="12" cy="13" r="4"/>
+            </svg>
+            <p>Bấm <strong>Thử biển mẫu</strong>, kéo thả ảnh xe vào đây hoặc bật <strong>Camera USB</strong></p>
+          </div>
+          <div class="cam-overlay-bar">
+            <span id="ocrStatusText">Sẵn sàng nhận diện</span>
+          </div>
+        </div>
+
+        <div class="cam-actions">
+          <button type="button" class="btn btn-ghost" id="btnSampleImg">Thử biển mẫu (30A)</button>
+          <label class="btn btn-ghost file-btn">
+            Tải ảnh xe...
+            <input type="file" id="fileImgUpload" accept="image/*" hidden />
+          </label>
+          <label class="toggle-inline">
+            <input type="checkbox" id="chkAutoDispatch" checked />
+            <span>Tự mở cổng</span>
+          </label>
+        </div>
+      </article>
+
+      <article class="card">
+        <div class="card-head">
+          <h2>Thao tác Bảo vệ (Nhập tay / Xử lý sự cố)</h2>
+          <button type="button" class="btn btn-xs btn-ghost" id="btnClearChecks">Xóa Chờ KT #01/#02</button>
+        </div>
+
+        <div class="plate-form">
+          <div class="plate-input-wrap">
+            <span class="plate-tag">VN</span>
+            <input type="text" id="inpPlate" value="30A12345" maxlength="10" placeholder="VD: 30A12345" autocomplete="off" />
+          </div>
+          <div class="plate-btn-row">
+            <button type="button" class="btn btn-blue btn-lg" id="btnManualIn">
+              <span>↑ Cấp ô &amp; Mở Cổng Vào</span>
+            </button>
+            <button type="button" class="btn btn-teal btn-lg" id="btnManualOut">
+              <span>↓ Mở Cổng Ra</span>
+            </button>
+          </div>
+        </div>
+
+        <div class="toast-inline hidden" id="actionToast"></div>
+      </article>
+    </section>
+
+    <!-- Cột giữa: Sơ đồ 6 ô đỗ SVG tương tác -->
+    <section class="col-stack">
+      <article class="card card-map">
+        <div class="card-head">
+          <div>
+            <h2>Sơ đồ Mặt bằng 6 Ô Đỗ &amp; Lộ trình Chỉ dẫn</h2>
+            <p class="card-hint" id="mapHint">Click chuột trái vào ô để bật/tắt Có xe · Chuột phải để giả lập Lỗi cảm biến</p>
+          </div>
+          <div class="map-legend">
+            <span class="leg leg-free">Trống</span>
+            <span class="leg leg-res">Đang giữ</span>
+            <span class="leg leg-occ">Có xe</span>
+            <span class="leg leg-warn">Cảnh báo</span>
+          </div>
+        </div>
+
+        <div class="map-svg-wrap">
+          <svg id="parkingSvg" viewBox="0 0 560 456" width="100%" height="100%" role="img" aria-label="Sơ đồ 6 ô đỗ xe A1 đến B3">
+            <defs>
+              <linearGradient id="asphaltGrad" x1="0" y1="0" x2="0" y2="1">
+                <stop offset="0%" stop-color="#0f172a" />
+                <stop offset="100%" stop-color="#111c33" />
+              </linearGradient>
+              <filter id="blueGlow" x="-30%" y="-30%" width="160%" height="160%">
+                <feGaussianBlur stdDeviation="4" result="blur" />
+                <feMerge>
+                  <feMergeNode in="blur" />
+                  <feMergeNode in="SourceGraphic" />
+                </feMerge>
+              </filter>
+              <marker id="routeArrow" viewBox="0 0 12 12" refX="9" refY="6" markerWidth="10" markerHeight="10" orient="auto">
+                <path d="M 0 1 L 11 6 L 0 11 z" fill="#38bdf8" />
+              </marker>
+            </defs>
+
+            <!-- Nền sân bãi & tường bao -->
+            <rect x="14" y="14" width="532" height="378" rx="16" fill="url(#asphaltGrad)" stroke="#334155" stroke-width="2.5" />
+            <!-- Mở cửa cổng vào ở đáy -->
+            <rect x="224" y="388" width="112" height="12" fill="#0d1526" />
+
+            <!-- Nhãn khu vực -->
+            <text x="116" y="40" text-anchor="middle" class="svg-zone-label">DÃY A · BÊN TRÁI</text>
+            <text x="280" y="40" text-anchor="middle" class="svg-zone-label">LỐI ĐI TRUNG TÂM</text>
+            <text x="444" y="40" text-anchor="middle" class="svg-zone-label">DÃY B · BÊN PHẢI</text>
+
+            <!-- Vạch kẻ tim lối đi -->
+            <line x1="280" y1="54" x2="280" y2="370" stroke="#1e293b" stroke-width="2" stroke-dasharray="10 10" />
+
+            <!-- Lớp 6 ô đỗ (vẽ động bằng JS) -->
+            <g id="svgSlotsLayer"></g>
+
+            <!-- Lớp mũi tên lộ trình chỉ dẫn động -->
+            <g id="svgRouteLayer"></g>
+
+            <!-- Trụ & Thanh chắn Barie cổng vào #01 -->
+            <g id="svgEntranceGate">
+              <rect x="210" y="378" width="16" height="24" rx="4" fill="#475569" stroke="#94a3b8" stroke-width="1.5" />
+              <rect x="334" y="378" width="16" height="24" rx="4" fill="#475569" stroke="#94a3b8" stroke-width="1.5" />
+              <g id="svgBarrierArm" transform="translate(224, 390)">
+                <rect x="0" y="-4" width="110" height="8" rx="4" fill="#ef4444" />
+                <rect x="18" y="-4" width="14" height="8" fill="#f8fafc" />
+                <rect x="48" y="-4" width="14" height="8" fill="#f8fafc" />
+                <rect x="78" y="-4" width="14" height="8" fill="#f8fafc" />
+              </g>
+              <text x="280" y="432" text-anchor="middle" class="svg-gate-title">▲ CỔNG VÀO — ESP32 #01 (SERVO SG90)</text>
+            </g>
+          </svg>
+        </div>
+      </article>
+    </section>
+
+    <!-- Cột phải: 2 Bảng hiển thị OLED / LCD 1602 & Bộ mô phỏng TEST -->
+    <section class="col-stack">
+      <!-- Cổng vào #01 -->
+      <article class="card gate-card">
+        <div class="card-head">
+          <div class="gate-title-group">
+            <span class="unit-chip">ESP32 #01</span>
+            <h2>Cổng Vào · OLED SSD1306</h2>
+          </div>
+          <span class="badge" id="g1StateBadge">--</span>
+        </div>
+
+        <div class="oled-screen" id="g1Display">
+          <div class="oled-top">
+            <span>SSD1306 0.96" I2C</span>
+            <span id="g1RfidChip" class="rfid-chip">RFID: —</span>
+          </div>
+          <div class="oled-line1" id="g1Led1">ĐANG KẾT NỐI...</div>
+          <div class="oled-line2" id="g1Led2"></div>
+        </div>
+
+        <div class="sensor-strip" id="g1Sensors">
+          <span class="sp" data-bit="1">IR1 Trước</span>
+          <span class="sp" data-bit="2">Vùng chắn</span>
+          <span class="sp" data-bit="4">IR2 Sau</span>
+          <span class="sp" data-bit="8">Mở hết</span>
+          <span class="sp" data-bit="16">Đóng hết</span>
+        </div>
+        <div class="reg-line" id="g1Regs">ACK=0 | ACTIVE=0 | PASSED=0</div>
+      </article>
+
+      <!-- Cổng ra #02 -->
+      <article class="card gate-card">
+        <div class="card-head">
+          <div class="gate-title-group">
+            <span class="unit-chip unit-chip-teal">ESP32 #02</span>
+            <h2>Cổng Ra · LCD 1602 I2C</h2>
+          </div>
+          <span class="badge" id="g2StateBadge">--</span>
+        </div>
+
+        <div class="lcd-screen" id="g2Display">
+          <div class="lcd-top">
+            <span>LCD 1602 (16×2)</span>
+            <span id="g2RfidChip" class="rfid-chip">RFID: —</span>
+          </div>
+          <div class="lcd-line1" id="g2Led1">DANG KET NOI...</div>
+          <div class="lcd-line2" id="g2Led2"></div>
+        </div>
+
+        <div class="sensor-strip" id="g2Sensors">
+          <span class="sp" data-bit="1">IR1 Trước</span>
+          <span class="sp" data-bit="2">Vùng chắn</span>
+          <span class="sp" data-bit="4">IR2 Sau</span>
+          <span class="sp" data-bit="8">Mở hết</span>
+          <span class="sp" data-bit="16">Đóng hết</span>
+        </div>
+        <div class="reg-line" id="g2Regs">ACK=0 | ACTIVE=0 | PASSED=0</div>
+      </article>
+
+      <!-- Bộ mô phỏng phần cứng (tự ẩn khi chạy cổng RS-485 thật) -->
+      <article class="card sim-card" id="simCard">
+        <div class="card-head">
+          <h2>Giả lập Phần cứng &amp; Quẹt Thẻ RC522 (TEST)</h2>
+          <span class="badge badge-violet">Mô phỏng</span>
+        </div>
+
+        <div class="sim-toggles">
+          <label class="toggle-inline">
+            <input type="checkbox" id="chkAutoGate" checked />
+            <span>Tự nâng/hạ Servo &amp; xe qua (1.3s)</span>
+          </label>
+          <label class="toggle-inline">
+            <input type="checkbox" id="chkAutoPark" checked />
+            <span>Tự đỗ vào ô (2.0s)</span>
+          </label>
+        </div>
+
+        <div class="rfid-sim-row">
+          <input type="text" id="inpSimRfid" list="rfidPresets" value="A3B14C09" maxlength="16" placeholder="UID hex..." />
+          <datalist id="rfidPresets">
+            <option value="A3B14C09"></option>
+            <option value="C2D48E11"></option>
+            <option value="F0912B77"></option>
+          </datalist>
+          <button type="button" class="btn btn-violet btn-xs" id="btnTapRfidIn">Quẹt Thẻ Vào #01</button>
+          <button type="button" class="btn btn-pink btn-xs" id="btnTapRfidOut">Quẹt Thẻ Ra #02</button>
+        </div>
+
+        <div class="sim-btn-row">
+          <button type="button" class="btn btn-xs btn-ghost" data-preset="b2">Nạp mẫu B2</button>
+          <button type="button" class="btn btn-xs btn-ghost" data-preset="clear">Trống 6 ô</button>
+          <button type="button" class="btn btn-xs btn-danger-soft" id="btnToggleU1Link" data-preset="toggle_u1">Ngắt RS-485 #01</button>
+        </div>
+
+        <div class="sim-steps">
+          <div class="step-group">
+            <span>#01:</span>
+            <button type="button" class="btn-step" data-unit="1" data-act="front">Xe chờ</button>
+            <button type="button" class="btn-step" data-unit="1" data-act="open">Mở hết</button>
+            <button type="button" class="btn-step" data-unit="1" data-act="pass">Xe qua</button>
+            <button type="button" class="btn-step" data-unit="1" data-act="close">Đóng hết</button>
+            <button type="button" class="btn-step btn-step-warn" data-unit="1" data-act="obstruct">Vật cản</button>
+          </div>
+          <div class="step-group">
+            <span>#02:</span>
+            <button type="button" class="btn-step" data-unit="2" data-act="front">Xe chờ</button>
+            <button type="button" class="btn-step" data-unit="2" data-act="open">Mở hết</button>
+            <button type="button" class="btn-step" data-unit="2" data-act="pass">Xe qua</button>
+            <button type="button" class="btn-step" data-unit="2" data-act="close">Đóng hết</button>
+          </div>
+        </div>
+      </article>
+    </section>
+  </main>
+
+  <!-- Khu vực dưới: Lịch sử lượt xe SQLite & Nhật ký Modbus -->
+  <section class="bottom-grid">
+    <article class="card">
+      <div class="card-head">
+        <h2>Lịch sử Lượt xe Vào / Ra (SQLite)</h2>
+        <div class="filter-tabs" id="visitFilters">
+          <button type="button" class="ftab active" data-filter="all">Tất cả</button>
+          <button type="button" class="ftab" data-filter="active">Đang trong bãi</button>
+          <button type="button" class="ftab" data-filter="check">Cần kiểm tra</button>
+        </div>
+      </div>
+
+      <div class="table-wrap">
+        <table class="visits-table">
+          <thead>
+            <tr>
+              <th>#</th>
+              <th>Chiều</th>
+              <th>Biển số</th>
+              <th>Thẻ RFID</th>
+              <th>Ô</th>
+              <th>Trạng thái</th>
+              <th>Vào / Đỗ / Ra</th>
+              <th>Thao tác nhanh</th>
+            </tr>
+          </thead>
+          <tbody id="visitsTbody"></tbody>
+        </table>
+      </div>
+    </article>
+
+    <article class="card">
+      <div class="card-head">
+        <h2>Nhật ký Điều phối &amp; Modbus RTU</h2>
+        <span class="badge badge-subtle">Thời gian thực</span>
+      </div>
+      <div class="log-console" id="logConsole"></div>
+    </article>
+  </section>
+
+  <script src="/app.js"></script>
+</body>
+</html>

@@ -462,6 +462,75 @@ class ModbusParkingTests(unittest.TestCase):
         _, occ_m, _, avail_m, avail_cnt = ctrl.current_masks()
         self.assertEqual((occ_m, avail_m, avail_cnt), (0, ALL_SLOTS_MASK, 6))
 
+    def test_web_dashboard_server_and_api(self) -> None:
+        from http.server import ThreadingHTTPServer
+        import json
+        import threading
+        from types import SimpleNamespace
+        from urllib.request import Request, urlopen
+        from web_bao_ve import ParkingWebApp, make_handler
+
+        args = SimpleNamespace(
+            port=None,
+            db=":memory:",
+            slot_mode="auto",
+            auth_mode="either",
+            baud=19200,
+            serial_timeout=0.18,
+            poll_interval=0.10,
+            parking_timeout=45.0,
+            camera=0,
+            interval=0.40,
+            threads=1,
+            conf=0.35,
+            ocr_conf=0.40,
+            width=640,
+            height=480,
+        )
+        app = ParkingWebApp(args)
+        server = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(app))
+        port = server.server_address[1]
+        th = threading.Thread(target=server.serve_forever, daemon=True)
+        th.start()
+        try:
+            base = f"http://127.0.0.1:{port}"
+            with urlopen(f"{base}/") as resp:
+                self.assertEqual(resp.status, 200)
+                html = resp.read()
+                self.assertTrue(b"ParkHub" in html or b"Smart Parking OS" in html)
+            with urlopen(f"{base}/style.css") as resp:
+                self.assertEqual(resp.status, 200)
+            with urlopen(f"{base}/app.js") as resp:
+                self.assertEqual(resp.status, 200)
+
+            def post(path: str, payload: dict) -> dict:
+                req = Request(
+                    f"{base}{path}",
+                    data=json.dumps(payload).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urlopen(req) as r:
+                    return json.loads(r.read().decode("utf-8"))
+
+            self.assertTrue(post("/api/sim/preset", {"preset": "b2"})["ok"])
+            entry = post("/api/entry", {"plate": "30A12345"})
+            self.assertTrue(entry["ok"])
+            self.assertEqual(entry["slot_id"], 5)  # B2
+
+            with urlopen(f"{base}/api/state") as resp:
+                state = json.loads(resp.read().decode("utf-8"))
+            self.assertEqual(state["guided_slot"], 5)
+            self.assertEqual(state["available_count"], 2)
+            self.assertEqual(len(state["slots"]), 6)
+
+            self.assertTrue(post("/api/auth-mode", {"auth_mode": "combined"})["ok"])
+            self.assertTrue(post("/api/sim/rfid", {"unit_id": 1, "uid": "A3B14C09"})["ok"])
+        finally:
+            server.shutdown()
+            server.server_close()
+            app.close()
+
 
 if __name__ == "__main__":
     unittest.main()

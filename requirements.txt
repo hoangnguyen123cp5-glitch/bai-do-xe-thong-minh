@@ -1,0 +1,7 @@
+# Python 3.11 / 3.12, CPU. Install the CPU torch pair first (see README).
+torch==2.11.0
+torchvision==0.26.0
+numpy==1.26.4
+opencv-python-headless==4.11.0.86
+easyocr==1.7.2
+Pillow>=10,<13

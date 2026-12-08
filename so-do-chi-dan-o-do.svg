@@ -1,0 +1,76 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 586"
+     width="880" height="586" role="img" aria-labelledby="title description"
+     font-family="'Segoe UI',Arial,'DejaVu Sans',sans-serif">
+  <title id="title">Chỉ dẫn từ cổng vào đến ô B2</title>
+  <desc id="description">Xe vào từ phía dưới, đi thẳng trên lối giữa rồi rẽ phải ở hàng thứ hai để vào B2.
+    Dãy A bên trái và dãy B bên phải. A1, B1 và A2 đã có xe, B2 được giữ cho xe này.
+    A3 và B3 còn trống. Màn hình LED tại cổng hiển thị Rẽ phải đến B2.</desc>
+  <defs>
+    <marker id="turn" viewBox="0 0 12 12" refX="10" refY="6"
+            markerWidth="23" markerHeight="23" orient="auto" markerUnits="userSpaceOnUse">
+      <path d="M 0 0 L 12 6 L 0 12 Z" fill="#1955a3"/>
+    </marker>
+    <g id="occupied" fill="#516073">
+      <rect x="-9" y="-9" width="18" height="18" rx="3"/>
+      <path d="M -5 0 H 5" stroke="white" stroke-width="2.5"/>
+    </g>
+    <circle id="free" cx="0" cy="0" r="8.5" fill="none" stroke="#43715f" stroke-width="2.5"/>
+    <g id="reserved" fill="none" stroke="#1955a3" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">
+      <circle r="10"/>
+      <path d="M -4 0 L -1 3 L 5 -4"/>
+    </g>
+  </defs>
+  <rect width="880" height="586" fill="white"/>
+  <text x="42" y="49" font-size="31" font-weight="650" fill="#15263b">Chỉ dẫn từ cổng vào đến ô B2</text>
+
+  <!-- Mặt bằng mở ở cổng phía dưới. Đếm hàng từ cổng vào. -->
+  <path d="M 375 466 H 51 V 80 H 829 V 466 H 505" fill="#f6f8fa"
+        stroke="#8b98a7" stroke-width="2.5" stroke-linecap="square"/>
+  <g text-anchor="middle" font-size="16" font-weight="650" fill="#374859">
+    <text x="197" y="111">Dãy A · bên trái</text>
+    <text x="440" y="111">Lối đi</text>
+    <text x="684" y="111">Dãy B · bên phải</text>
+  </g>
+
+  <g stroke-width="2">
+    <g fill="#fff" stroke="#688576" stroke-dasharray="7 4">
+      <rect x="73" y="126" width="248" height="92" rx="7"/>
+      <rect x="559" y="126" width="248" height="92" rx="7"/>
+    </g>
+    <g fill="#e4e9ee" stroke="#8995a1">
+      <rect x="73" y="240" width="248" height="92" rx="7"/>
+      <rect x="73" y="354" width="248" height="92" rx="7"/>
+      <rect x="559" y="354" width="248" height="92" rx="7"/>
+    </g>
+    <rect x="559" y="240" width="248" height="92" rx="7" fill="#e8f1fe" stroke="#1955a3" stroke-width="3"/>
+  </g>
+  <g font-size="29" font-weight="700" fill="#182a3a">
+    <text x="95" y="166">A3</text><text x="604" y="166">B3</text>
+    <text x="95" y="280">A2</text><text x="604" y="280" fill="#163f77">B2</text>
+    <text x="95" y="394">A1</text><text x="604" y="394">B1</text>
+  </g>
+  <g font-size="17" fill="#354453">
+    <text x="95" y="195">Trống</text><text x="604" y="195">Trống</text>
+    <text x="95" y="309">Đã có xe</text><text x="604" y="309" fill="#163f77">Giữ cho xe này</text>
+    <text x="95" y="423">Đã có xe</text><text x="604" y="423">Đã có xe</text>
+  </g>
+  <use href="#free" x="289" y="155"/><use href="#free" x="778" y="155"/>
+  <use href="#occupied" x="289" y="269"/><use href="#reserved" x="778" y="269"/>
+  <use href="#occupied" x="289" y="383"/><use href="#occupied" x="778" y="383"/>
+
+  <!-- Tuyến ví dụ chỉ một lượt: từ ngoài cổng đến giữa hàng 2. -->
+  <path d="M 440 519 V 308 Q 440 286 462 286 H 582" fill="none"
+        stroke="#1955a3" stroke-width="7" stroke-linecap="round" marker-end="url(#turn)"/>
+  <path d="M 430 402 L 440 388 L 450 402" fill="none" stroke="#1955a3"
+        stroke-width="5" stroke-linecap="round" stroke-linejoin="round"/>
+  <g fill="#344556">
+    <rect x="367" y="456" width="12" height="22" rx="3"/>
+    <rect x="501" y="456" width="12" height="22" rx="3"/>
+  </g>
+  <path d="M 283 494 H 326 L 368 470" fill="none" stroke="#627483" stroke-width="1.8"/>
+  <text x="273" y="501" text-anchor="end" font-size="19" font-weight="600" fill="#344556">Cổng vào</text>
+  <text x="440" y="550" text-anchor="middle" font-size="21" font-weight="650" fill="#1955a3">Xe vào</text>
+  <rect x="559" y="480" width="248" height="80" rx="7" fill="#1b2d3e"/>
+  <text x="577" y="507" fill="#cee0f1" font-size="15">LED tại cổng vào</text>
+  <text x="577" y="540" fill="white" font-size="26" font-weight="700">RẼ PHẢI → B2</text>
+</svg>

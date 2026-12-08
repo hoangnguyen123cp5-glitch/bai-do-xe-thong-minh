@@ -1,0 +1,19 @@
+# Python virtual environment & bytecode
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+
+# Local SQLite runtime database
+*.sqlite3
+*.sqlite3-shm
+*.sqlite3-wal
+
+# EasyOCR weights (auto-downloaded on first run; >80 MB)
+models_ocr/*.pth
+models_ocr/user_network/
+
+# OS / IDE files
+.DS_Store
+Thumbs.db
+.vscode/

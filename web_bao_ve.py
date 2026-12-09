@@ -18,7 +18,7 @@ import socket
 import sys
 import threading
 import time
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 
 import cv2
 import numpy as np
@@ -48,11 +48,20 @@ from modbus_rtu import (
     UNKNOWN_AVAILABLE_COUNT,
     format_led_text,
 )
+from bang_gia import (
+    KIND_MONTHLY_EXPIRED,
+    KIND_MONTHLY_VALID,
+    KIND_UNKNOWN,
+    KIND_VISITOR,
+    format_duration,
+)
 from parking_controller import (
     ParkingController,
     ParkingStore,
+    VISIT_EXIT_HOLD,
     VISIT_PASSED_GATE,
     VISIT_RESERVED,
+    VisitRecord,
 )
 
 
@@ -60,6 +69,8 @@ PROJECT_DIR = Path(__file__).resolve().parent
 WEB_DIR = PROJECT_DIR / "web_ui"
 REACT_DIST_DIR = PROJECT_DIR / "parkhub-web" / "dist"
 SAMPLE_IMAGE = PROJECT_DIR / "bien_mau.png"
+DEFAULT_SNAPSHOT_DIR = PROJECT_DIR / "snapshots"
+_HOLD_CODE_RE = re.compile(r"^\[([A-Z_]+)\]\s*")
 
 GATE_STATE_NAMES = {
     0: "Chưa rõ",
@@ -169,6 +180,8 @@ class ParkingWebApp:
         self._next_ocr_at = 0.0
         self._latest_jpeg: bytes | None = None
         self._frame_seq = 0
+        snap_dir = getattr(args, "snapshot_dir", None)
+        self.snapshot_dir = Path(snap_dir) if snap_dir else DEFAULT_SNAPSHOT_DIR
 
         reconciled = self.controller.reconcile_startup()
         self.controller.poll_once()
@@ -331,9 +344,28 @@ class ParkingWebApp:
         if target is not None:
             target.set_vehicle_sensors(front=True, barrier=False, past=False)
         out = self.controller.handle_camera_plate(unit_id, plate)
+        if out.visit_id and self._latest_jpeg is not None:
+            self._save_snapshot(out.visit_id, self._latest_jpeg)
         self.controller.poll_once()
         self._flush_ctrl_events()
         return {"ok": out.accepted, "message": out.message, "visit_id": out.visit_id, "slot_id": out.slot_id}
+
+    def _save_snapshot(self, visit_id: int, jpeg: bytes) -> None:
+        """Lưu ảnh khung hình gắn với lượt xe (không ghi đè ảnh đã có)."""
+        try:
+            self.snapshot_dir.mkdir(parents=True, exist_ok=True)
+            target = self.snapshot_dir / f"visit_{int(visit_id)}.jpg"
+            if not target.exists():
+                target.write_bytes(jpeg)
+        except OSError as exc:
+            self._add_log("warn", f"Không lưu được ảnh lượt #{visit_id}: {exc}")
+
+    def get_snapshot(self, visit_id: int) -> bytes | None:
+        target = self.snapshot_dir / f"visit_{int(visit_id)}.jpg"
+        try:
+            return target.read_bytes() if target.is_file() else None
+        except OSError:
+            return None
 
     # ===================== HÀM XỬ LÝ API =====================
     def get_state(self) -> dict:
@@ -720,6 +752,192 @@ class ParkingWebApp:
                 self.auto_park_sim = bool(auto_park)
             return {"ok": True, "auto_gate": self.auto_gate_sim, "auto_park": self.auto_park_sim}
 
+    # ===================== API MÀN HÌNH BẢO VỆ (/guard) =====================
+    def _badge_text(self, kind: str, plate: str, uid: str, wall_now: float) -> str:
+        if kind == KIND_MONTHLY_VALID:
+            row = self.store.find_monthly_pass(plate, uid)
+            if row is not None:
+                days = max(0, int((float(row["valid_until"]) - wall_now) // 86400))
+                return f"VÉ THÁNG – còn {days} ngày"
+            return "VÉ THÁNG"
+        if kind == KIND_MONTHLY_EXPIRED:
+            return "VÉ THÁNG HẾT HẠN"
+        if kind == KIND_VISITOR:
+            return "KHÁCH LƯỢT"
+        return "KHÔNG CÓ LƯỢT VÀO"
+
+    def _exit_view(self, v: VisitRecord, wall_now: float) -> dict:
+        match = _HOLD_CODE_RE.match(v.note or "")
+        code = match.group(1) if match else ""
+        reason = _HOLD_CODE_RE.sub("", v.note or "", count=1)
+        in_v = self.store.get_visit(v.link_visit_id) if v.link_visit_id else None
+        start = (in_v.entry_time or in_v.created_at) if in_v is not None else None
+        end = v.exit_time if v.exit_time is not None else wall_now
+        return {
+            "visit_id": v.visit_id,
+            "state": v.state,
+            "hold_code": code if v.state == VISIT_EXIT_HOLD else "",
+            "reason": reason,
+            "plate": v.plate,
+            "rfid_uid": v.rfid_uid,
+            "link_visit_id": v.link_visit_id,
+            "entry_plate": in_v.plate if in_v is not None else "",
+            "entry_rfid": in_v.rfid_uid if in_v is not None else "",
+            "slot_name": SLOTS[in_v.slot_id].name if (in_v is not None and in_v.slot_id in SLOTS) else "",
+            "entry_time": _fmt_time(start),
+            "duration_text": format_duration(end - start) if start is not None else "",
+            "fee": v.fee,
+            "customer_kind": v.customer_kind or KIND_UNKNOWN,
+            "badge_text": self._badge_text(v.customer_kind, in_v.plate if in_v else v.plate, v.rfid_uid, wall_now),
+            "created_at": _fmt_time(v.created_at),
+            "exit_time": _fmt_time(v.exit_time),
+            "has_exit_snapshot": (self.snapshot_dir / f"visit_{v.visit_id}.jpg").is_file(),
+            "has_entry_snapshot": bool(in_v) and (self.snapshot_dir / f"visit_{in_v.visit_id}.jpg").is_file(),
+        }
+
+    def get_guard_state(self, actor: str = "") -> dict:
+        with self.lock:
+            wall_now = time.time()
+            snap = self.controller.snapshots.get(UNIT_EXIT)
+            fresh = self.controller.unit_is_fresh(UNIT_EXIT)
+            holds = [self._exit_view(v, wall_now) for v in self.store.list_exit_holds()]
+            recent = [self._exit_view(v, wall_now) for v in self.store.list_recent_exits(limit=8)]
+            recent = [r for r in recent if r["state"] != VISIT_EXIT_HOLD][:5]
+            current = holds[0] if holds else None
+            if current is None and recent and recent[0]["state"] != "CANCELLED":
+                # Hiện lại xe vừa được mở cổng trong 20 giây để bảo vệ thu đúng số tiền.
+                last = self.store.get_visit(recent[0]["visit_id"])
+                ref_ts = (last.exit_time or last.created_at) if last else 0
+                if last is not None and wall_now - ref_ts <= 20:
+                    current = recent[0]
+            parked = []
+            for v in self.store.list_open_in_visits():
+                kind, fee = self.controller.classify_exit(v, v.plate, v.rfid_uid, wall_now)
+                start = v.entry_time or v.created_at
+                parked.append({
+                    "visit_id": v.visit_id,
+                    "plate": v.plate,
+                    "rfid_uid": v.rfid_uid,
+                    "slot_name": SLOTS[v.slot_id].name if v.slot_id in SLOTS else "",
+                    "entry_time": _fmt_time(start),
+                    "duration_text": format_duration(wall_now - start),
+                    "parking_fee": fee,
+                    "customer_kind": kind,
+                })
+            shift = None
+            if actor:
+                row = self.store.get_open_shift(actor)
+                if row is not None:
+                    count, cash = self.store.shift_totals(float(row["opened_at"]), wall_now)
+                    shift = {
+                        "shift_id": int(row["shift_id"]),
+                        "actor": actor,
+                        "opened_at": _fmt_time(float(row["opened_at"])),
+                        "vehicle_count": count,
+                        "system_cash": cash,
+                    }
+            return {
+                "ok": True,
+                "is_simulated": self.is_simulated,
+                "bus_label": self.bus_label,
+                "exit_gate": {
+                    "online": bool(snap is not None and fresh),
+                    "gate_state_name": GATE_STATE_NAMES.get(snap.gate_state, "—") if (snap and fresh) else "MẤT KẾT NỐI",
+                    "busy": bool(snap and fresh and (snap.active_visit != 0 or snap.gate_state != GATE_CLOSED)),
+                    "active_visit": snap.active_visit if (snap and fresh) else 0,
+                },
+                "camera_running": self.camera_running,
+                "holds": holds,
+                "current": current,
+                "recent_exits": recent,
+                "parked": parked,
+                "tariff": self.store.get_tariff(),
+                "shift": shift,
+                "events": self.store.list_events(limit=15),
+            }
+
+    def _after_guard_action(self, text: str, level: str = "info") -> None:
+        self.controller.poll_once()
+        self._flush_ctrl_events()
+        self._add_log(level, text)
+
+    def api_guard_approve(self, visit_id: int, actor: str, reason: str, fee: int | None) -> dict:
+        with self.lock:
+            out = self.controller.approve_exit_hold(visit_id, actor=actor, reason=reason, fee=fee)
+            self._after_guard_action(f"[Bảo vệ {actor}] {out.message}", "success" if out.accepted else "warn")
+            return {"ok": out.accepted, "message": out.message, "visit_id": out.visit_id}
+
+    def api_guard_reject(self, visit_id: int, actor: str, reason: str) -> dict:
+        with self.lock:
+            self.controller.reject_exit_hold(visit_id, actor=actor, reason=reason)
+            self._after_guard_action(f"[Bảo vệ {actor}] Từ chối lượt chờ #{visit_id}: {reason or '—'}", "warn")
+            return {"ok": True, "message": f"Đã từ chối lượt chờ #{visit_id} và giữ barie đóng."}
+
+    def api_guard_correct_plate(self, visit_id: int, plate: str, actor: str, reason: str) -> dict:
+        with self.lock:
+            updated = self.controller.correct_hold_plate(visit_id, plate, actor=actor, reason=reason)
+            self._after_guard_action(f"[Bảo vệ {actor}] Sửa biển lượt chờ #{visit_id} thành {updated.plate}.")
+            return {"ok": True, "message": f"Đã sửa biển thành {updated.plate}.", "hold": self._exit_view(updated, time.time())}
+
+    def api_guard_manual_open(self, actor: str, reason: str, plate: str) -> dict:
+        with self.lock:
+            if self.sim_u2 is not None:
+                self.sim_u2.set_vehicle_sensors(front=True, barrier=False, past=False)
+            out = self.controller.manual_open_exit(actor=actor, reason=reason, plate=plate)
+            self._after_guard_action(f"[Bảo vệ {actor}] {out.message}", "warn")
+            return {"ok": out.accepted, "message": out.message, "visit_id": out.visit_id}
+
+    def api_guard_lost_ticket(self, in_visit_id: int, actor: str, identity_note: str) -> dict:
+        with self.lock:
+            if self.sim_u2 is not None:
+                self.sim_u2.set_vehicle_sensors(front=True, barrier=False, past=False)
+            out = self.controller.lost_ticket_exit(in_visit_id, actor=actor, identity_note=identity_note)
+            fee = 0
+            if out.accepted:
+                v = self.store.get_visit(out.visit_id)
+                fee = v.fee if v else 0
+            self._after_guard_action(f"[Bảo vệ {actor}] Mất thẻ lượt vào #{in_visit_id}: {out.message}", "warn")
+            return {"ok": out.accepted, "message": out.message, "visit_id": out.visit_id, "fee": fee}
+
+    def api_shift_open(self, actor: str) -> dict:
+        with self.lock:
+            shift_id = self.store.open_shift(actor, time.time())
+            return {"ok": True, "shift_id": shift_id}
+
+    def api_shift_close(self, shift_id: int, counted_cash: int, note: str) -> dict:
+        with self.lock:
+            closed = self.store.close_shift(shift_id, counted_cash, note, time.time())
+            self._add_log(
+                "warn" if closed["discrepancy"] else "info",
+                f"Kết ca #{shift_id} ({closed['actor']}): {closed['vehicle_count']} xe, "
+                f"hệ thống {closed['system_cash']} đ, thực đếm {closed['counted_cash']} đ, lệch {closed['discrepancy']} đ.",
+            )
+            return {"ok": True, "shift": closed}
+
+    def api_set_tariff(self, values: dict, actor: str) -> dict:
+        with self.lock:
+            before = self.store.get_tariff()
+            after = self.store.set_tariff({k: int(v) for k, v in values.items()})
+            changed = {k: (before[k], after[k]) for k in after if before[k] != after[k]}
+            if changed:
+                from parking_controller import EV_TARIFF_CHANGE
+
+                self.store.add_event(
+                    EV_TARIFF_CHANGE,
+                    ts=time.time(),
+                    actor=actor,
+                    reason="; ".join(f"{k}: {a} -> {b}" for k, (a, b) in changed.items()),
+                )
+            return {"ok": True, "tariff": after}
+
+    def api_add_monthly_pass(self, plate: str, rfid_uid: str, owner: str, valid_days: int) -> dict:
+        cleaned = re.sub(r"[^A-Z0-9]", "", plate.upper())
+        if valid_days <= 0:
+            raise ValueError("Số ngày hiệu lực phải lớn hơn 0")
+        with self.lock:
+            pass_id = self.store.add_monthly_pass(cleaned, rfid_uid, owner, time.time() + valid_days * 86400)
+            return {"ok": True, "pass_id": pass_id}
+
     def close(self) -> None:
         self.stop_event.set()
         self._poll_thread.join(timeout=1.0)
@@ -756,10 +974,54 @@ def make_handler(app: ParkingWebApp):
             raw = self.rfile.read(length)
             return json.loads(raw.decode("utf-8"))
 
+        def _send_jpeg(self, jpeg: bytes | None) -> None:
+            if jpeg is None:
+                self.send_response(HTTPStatus.NOT_FOUND)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            self.send_response(HTTPStatus.OK)
+            self.send_header("Content-Type", "image/jpeg")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", str(len(jpeg)))
+            self.end_headers()
+            self.wfile.write(jpeg)
+
         def do_GET(self) -> None:  # noqa: N802
-            path = urlparse(self.path).path
+            parsed = urlparse(self.path)
+            path = parsed.path
+            query = {k: v[-1] for k, v in parse_qs(parsed.query).items()}
             if path == "/api/state":
                 self._send_json(app.get_state())
+                return
+            if path == "/api/guard":
+                self._send_json(app.get_guard_state(query.get("actor", "")))
+                return
+            if path == "/api/events":
+                with app.lock:
+                    rows = app.store.list_events(
+                        limit=min(500, int(query.get("limit", "100") or 100)),
+                        kind=query.get("kind", ""),
+                        actor=query.get("actor", ""),
+                    )
+                self._send_json({"ok": True, "events": rows})
+                return
+            if path == "/api/shifts":
+                with app.lock:
+                    rows = app.store.list_shifts(limit=min(200, int(query.get("limit", "50") or 50)))
+                self._send_json({"ok": True, "shifts": rows})
+                return
+            if path == "/api/tariff":
+                with app.lock:
+                    self._send_json({"ok": True, "tariff": app.store.get_tariff()})
+                return
+            if path == "/api/monthly-passes":
+                with app.lock:
+                    self._send_json({"ok": True, "passes": app.store.list_monthly_passes()})
+                return
+            snap_match = re.fullmatch(r"/api/snapshot/(\d+)\.jpg", path)
+            if snap_match:
+                self._send_jpeg(app.get_snapshot(int(snap_match.group(1))))
                 return
             if path == "/api/camera/frame":
                 jpeg = app.get_latest_jpeg()
@@ -860,10 +1122,66 @@ def make_handler(app: ParkingWebApp):
                     self._send_json(app.api_sim_rfid(int(body["unit_id"]), str(body.get("uid", ""))))
                 elif path == "/api/sim/config":
                     self._send_json(app.api_sim_config(body.get("auto_gate"), body.get("auto_park")))
+                elif path == "/api/guard/approve":
+                    fee = body.get("fee")
+                    self._send_json(
+                        app.api_guard_approve(
+                            int(body["visit_id"]),
+                            str(body.get("actor", "")),
+                            str(body.get("reason", "")),
+                            int(fee) if fee is not None else None,
+                        )
+                    )
+                elif path == "/api/guard/reject":
+                    self._send_json(
+                        app.api_guard_reject(int(body["visit_id"]), str(body.get("actor", "")), str(body.get("reason", "")))
+                    )
+                elif path == "/api/guard/correct-plate":
+                    self._send_json(
+                        app.api_guard_correct_plate(
+                            int(body["visit_id"]),
+                            str(body.get("plate", "")),
+                            str(body.get("actor", "")),
+                            str(body.get("reason", "")),
+                        )
+                    )
+                elif path == "/api/guard/manual-open":
+                    self._send_json(
+                        app.api_guard_manual_open(
+                            str(body.get("actor", "")), str(body.get("reason", "")), str(body.get("plate", ""))
+                        )
+                    )
+                elif path == "/api/guard/lost-ticket":
+                    self._send_json(
+                        app.api_guard_lost_ticket(
+                            int(body["in_visit_id"]), str(body.get("actor", "")), str(body.get("identity_note", ""))
+                        )
+                    )
+                elif path == "/api/shift/open":
+                    self._send_json(app.api_shift_open(str(body.get("actor", ""))))
+                elif path == "/api/shift/close":
+                    self._send_json(
+                        app.api_shift_close(
+                            int(body["shift_id"]), int(body.get("counted_cash", 0)), str(body.get("note", ""))
+                        )
+                    )
+                elif path == "/api/tariff":
+                    self._send_json(app.api_set_tariff(dict(body.get("tariff", {})), str(body.get("actor", ""))))
+                elif path == "/api/monthly-pass":
+                    self._send_json(
+                        app.api_add_monthly_pass(
+                            str(body.get("plate", "")),
+                            str(body.get("rfid_uid", "")),
+                            str(body.get("owner", "")),
+                            int(body.get("valid_days", 30)),
+                        )
+                    )
                 else:
                     self._send_json({"ok": False, "message": f"Không hỗ trợ endpoint {path}"}, HTTPStatus.NOT_FOUND)
-            except (KeyError, ValueError, json.JSONDecodeError) as exc:
+            except (KeyError, ValueError, TypeError, json.JSONDecodeError) as exc:
                 self._send_json({"ok": False, "message": f"Yêu cầu không hợp lệ: {exc}"}, HTTPStatus.BAD_REQUEST)
+            except RuntimeError as exc:
+                self._send_json({"ok": False, "message": str(exc)}, HTTPStatus.CONFLICT)
 
     return Handler
 
@@ -879,6 +1197,7 @@ def main() -> None:
     parser.add_argument("--classic-ui", action="store_true", help="Luôn dùng giao diện SCADA web_ui thay vì bản build ParkHub React")
     parser.add_argument("--port", help="Cổng USB–RS-485 thật (ví dụ COM4 hoặc /dev/ttyUSB0). Bỏ trống để chạy TEST mô phỏng.")
     parser.add_argument("--db", type=Path, default=Path("bai_do_xe.sqlite3"), help="Tệp CSDL SQLite")
+    parser.add_argument("--snapshot-dir", type=Path, default=DEFAULT_SNAPSHOT_DIR, help="Thư mục lưu ảnh lượt xe vào/ra")
     parser.add_argument("--slot-mode", choices=("auto", "software", "esp32"), default="auto")
     parser.add_argument("--auth-mode", choices=("either", "combined"), default="either")
     parser.add_argument("--baud", type=int, default=19200)

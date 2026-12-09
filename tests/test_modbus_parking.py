@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import importlib.util
+import time
+from pathlib import Path
 import unittest
 
 from modbus_rtu import (
@@ -374,6 +377,7 @@ class ModbusParkingTests(unittest.TestCase):
         assert v2 is not None
         self.assertEqual(v2.slot_id, 3)  # A3
 
+    @unittest.skipUnless(importlib.util.find_spec("tkinter") is not None, "Máy không có tkinter (Pi chạy headless)")
     def test_guard_ui_helpers_and_slot_queries(self) -> None:
         from giao_dien_bao_ve import _extract_plate_from_status
 
@@ -444,6 +448,11 @@ class ModbusParkingTests(unittest.TestCase):
         self.assertFalse(mismatch.accepted)
         self.assertEqual(mismatch.led_mode, LED_WAIT_CHECK)
         self.assertEqual(u2.active_visit, 0)
+        # Chế độ LAI: xe lệch biển được giữ lại thành 1 lượt chờ bảo vệ xử lý.
+        holds = self.store.list_exit_holds()
+        self.assertEqual(len(holds), 1)
+        self.assertTrue(holds[0].note.startswith("[LECH_BIEN]"))
+        self.assertEqual(holds[0].link_visit_id, in_out.visit_id)
 
         # 4) Quẹt lại thẻ A3B14C09 + đúng biển 30A12345 -> mở cổng ra và trả lại ô A1 trống (6 chỗ)!
         u2.tap_rfid("A3B14C09")
@@ -459,8 +468,140 @@ class ModbusParkingTests(unittest.TestCase):
         v_done = self.store.get_visit(in_out.visit_id)
         assert v_done is not None
         self.assertEqual(v_done.state, VISIT_EXITED)
+        # Lượt chờ lệch biển cũ tự hủy khi lần đọc sau hợp lệ.
+        self.assertEqual(len(self.store.list_exit_holds()), 0)
         _, occ_m, _, avail_m, avail_cnt = ctrl.current_masks()
         self.assertEqual((occ_m, avail_m, avail_cnt), (0, ALL_SLOTS_MASK, 6))
+
+    def _software_system(self):
+        u1 = SimulatedEsp32Unit(UNIT_ENTRANCE, local_slot_sensors=False)
+        u2 = SimulatedEsp32Unit(UNIT_EXIT)
+        ctrl = ParkingController(
+            ModbusRtuClient(SimulatedRs485Bus([u1, u2])),
+            self.store,
+            slot_mode="software",
+            time_fn=lambda: self.clock.mono,
+            wall_time_fn=lambda: self.clock.wall,
+        )
+        self.assertEqual(ctrl.reconcile_startup(), {1: True, 2: True})
+        ctrl.poll_once()
+        return u1, u2, ctrl
+
+    @staticmethod
+    def _pass_gate(ctrl, unit, unit_id) -> None:
+        unit.finish_opening()
+        ctrl.poll_unit(unit_id)
+        unit.set_vehicle_sensors(front=False, barrier=True, past=True)
+        unit.set_vehicle_sensors(front=False, barrier=False, past=False)
+        unit.finish_closing()
+        ctrl.poll_unit(unit_id)
+
+    def _park(self, ctrl, u1, plate: str) -> int:
+        u1.set_vehicle_sensors(front=True, barrier=False, past=False)
+        out = ctrl.handle_entry_plate(plate)
+        self.assertTrue(out.accepted, out.message)
+        self._pass_gate(ctrl, u1, UNIT_ENTRANCE)
+        return out.visit_id
+
+    def test_exit_hybrid_hold_fee_monthly_pass_and_shift(self) -> None:
+        from parking_controller import (
+            EV_EXIT_APPROVED,
+            EV_LOST_TICKET,
+            EV_MANUAL_OPEN,
+            EV_PLATE_EDIT,
+            EV_REJECT_EXIT,
+            VISIT_CANCELLED,
+        )
+
+        u1, u2, ctrl = self._software_system()
+        shift_id = self.store.open_shift("bv1", self.clock.wall)
+        self.assertEqual(self.store.open_shift("bv1", self.clock.wall), shift_id)  # không mở trùng ca
+
+        # 1) Khách lượt khớp lượt vào -> tự mở, tính phí 3 giờ = 5.000 + 1 giờ × 3.000 = 8.000 đ
+        in_a = self._park(ctrl, u1, "30A12345")
+        self.clock.advance(3 * 3600)
+        u2.set_vehicle_sensors(front=True, barrier=False, past=False)
+        out_a = ctrl.handle_exit_plate("30A12345")
+        self.assertTrue(out_a.accepted, out_a.message)
+        va = self.store.get_visit(out_a.visit_id)
+        assert va is not None
+        self.assertEqual((va.fee, va.customer_kind, va.link_visit_id), (8000, "VISITOR", in_a))
+        self._pass_gate(ctrl, u2, UNIT_EXIT)
+        self.assertEqual(self.store.get_visit(in_a).state, VISIT_EXITED)
+
+        # 2) Biển lạ không có lượt vào -> GIỮ barie, không tạo trùng khi camera đọc lặp
+        u2.set_vehicle_sensors(front=True, barrier=False, past=False)
+        hold = ctrl.handle_exit_plate("51K00001")
+        self.assertFalse(hold.accepted)
+        self.assertEqual(u2.active_visit, 0)
+        again = ctrl.handle_exit_plate("51K00001")
+        self.assertEqual(again.visit_id, hold.visit_id)
+        self.assertEqual(len(self.store.list_exit_holds()), 1)
+        ctrl.poll_unit(UNIT_EXIT)
+        self.assertEqual(ctrl.snapshots[UNIT_EXIT].led_shown, LED_WAIT_CHECK)
+        with self.assertRaises(ValueError):
+            ctrl.correct_hold_plate(hold.visit_id, "51K00002", actor="bv1", reason="")  # bắt buộc lý do
+        fixed = ctrl.correct_hold_plate(hold.visit_id, "51K00002", actor="bv1", reason="OCR đọc nhầm số cuối")
+        self.assertTrue(fixed.note.startswith("[KHONG_CO_LUOT_VAO]"))
+        ctrl.reject_exit_hold(hold.visit_id, actor="bv1", reason="Không có giấy tờ")
+        self.assertEqual(self.store.get_visit(hold.visit_id).state, VISIT_CANCELLED)
+        self.assertEqual(self.store.list_exit_holds(), [])
+        ctrl.poll_unit(UNIT_EXIT)
+        ctrl.poll_unit(UNIT_EXIT)
+
+        # 3) Vé tháng hết hạn -> giữ barie; bảo vệ thu phí lượt rồi duyệt cho qua
+        in_b = self._park(ctrl, u1, "29A11111")
+        self.store.add_monthly_pass("29A11111", "", "Nguyễn Văn B", self.clock.wall - 60)
+        self.clock.advance(30 * 60)
+        u2.set_vehicle_sensors(front=True, barrier=False, past=False)
+        hold_b = ctrl.handle_exit_plate("29A11111")
+        self.assertFalse(hold_b.accepted)
+        hb = self.store.get_visit(hold_b.visit_id)
+        assert hb is not None
+        self.assertEqual((hb.customer_kind, hb.fee), ("MONTHLY_EXPIRED", 5000))
+        ctrl.poll_unit(UNIT_EXIT)
+        ok_b = ctrl.approve_exit_hold(hold_b.visit_id, actor="bv1", reason="Đã thu tiền lượt")
+        self.assertTrue(ok_b.accepted, ok_b.message)
+        self._pass_gate(ctrl, u2, UNIT_EXIT)
+        self.assertEqual(self.store.get_visit(in_b).state, VISIT_EXITED)
+
+        # 4) Vé tháng còn hạn -> tự mở, phí 0 đ
+        in_c = self._park(ctrl, u1, "30G55555")
+        self.store.add_monthly_pass("30G55555", "", "Trần C", self.clock.wall + 30 * 86400)
+        self.clock.advance(5 * 3600)
+        u2.set_vehicle_sensors(front=True, barrier=False, past=False)
+        out_c = ctrl.handle_exit_plate("30G55555")
+        self.assertTrue(out_c.accepted)
+        self.assertEqual(self.store.get_visit(out_c.visit_id).fee, 0)
+        self._pass_gate(ctrl, u2, UNIT_EXIT)
+
+        # 5) Mất thẻ: phí gửi 1 giờ (5.000) + phạt 50.000 = 55.000 đ
+        in_d = self._park(ctrl, u1, "30H77777")
+        self.clock.advance(3600)
+        with self.assertRaises(ValueError):
+            ctrl.lost_ticket_exit(in_d, actor="bv1", identity_note=" ")
+        lost = ctrl.lost_ticket_exit(in_d, actor="bv1", identity_note="CCCD 0010xxxx + đăng ký xe")
+        self.assertTrue(lost.accepted, lost.message)
+        self.assertEqual(self.store.get_visit(lost.visit_id).fee, 55000)
+        self._pass_gate(ctrl, u2, UNIT_EXIT)
+        self.assertEqual(self.store.get_visit(in_d).state, VISIT_EXITED)
+
+        # 6) Mở thủ công khi không có xe chờ: bắt buộc lý do, không thu tiền
+        with self.assertRaises(ValueError):
+            ctrl.manual_open_exit(actor="bv1", reason="")
+        manual = ctrl.manual_open_exit(actor="bv1", reason="Xe ưu tiên")
+        self.assertTrue(manual.accepted, manual.message)
+        self._pass_gate(ctrl, u2, UNIT_EXIT)
+
+        kinds = [e["kind"] for e in self.store.list_events(limit=50)]
+        for k in (EV_REJECT_EXIT, EV_PLATE_EDIT, EV_EXIT_APPROVED, EV_LOST_TICKET, EV_MANUAL_OPEN):
+            self.assertIn(k, kinds)
+
+        # 7) Kết ca: 5 lượt ra đã qua cổng; tiền hệ thống = 8.000 + 5.000 + 0 + 55.000 + 0
+        closed = self.store.close_shift(shift_id, 60000, "Thiếu 8.000 đ", self.clock.wall)
+        self.assertEqual((closed["vehicle_count"], closed["system_cash"], closed["discrepancy"]), (5, 68000, -8000))
+        with self.assertRaises(ValueError):
+            self.store.close_shift(shift_id, 0, "", self.clock.wall)
 
     def test_web_dashboard_server_and_api(self) -> None:
         from http.server import ThreadingHTTPServer
@@ -486,6 +627,8 @@ class ModbusParkingTests(unittest.TestCase):
             ocr_conf=0.40,
             width=640,
             height=480,
+            classic_ui=True,  # Kiểm tra giao diện SCADA web_ui; bản React được kiểm tra ở test riêng
+            snapshot_dir=None,
         )
         app = ParkingWebApp(args)
         server = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(app))
@@ -530,6 +673,147 @@ class ModbusParkingTests(unittest.TestCase):
             server.shutdown()
             server.server_close()
             app.close()
+
+    def _start_web(self, classic_ui: bool):
+        from http.server import ThreadingHTTPServer
+        import tempfile
+        import threading
+        from types import SimpleNamespace
+        from web_bao_ve import ParkingWebApp, make_handler
+
+        tmp = tempfile.mkdtemp(prefix="parkhub_test_")
+        args = SimpleNamespace(
+            port=None, db=":memory:", slot_mode="auto", auth_mode="either", baud=19200,
+            serial_timeout=0.18, poll_interval=0.05, parking_timeout=45.0, camera=0, interval=0.40,
+            threads=1, conf=0.35, ocr_conf=0.40, width=640, height=480,
+            classic_ui=classic_ui, snapshot_dir=tmp,
+        )
+        app = ParkingWebApp(args)
+        server = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(app))
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+
+        def stop() -> None:
+            server.shutdown()
+            server.server_close()
+            app.close()
+
+        return app, f"http://127.0.0.1:{server.server_address[1]}", stop
+
+    @staticmethod
+    def _http(base: str, path: str, payload: dict | None = None) -> tuple[int, dict]:
+        import json
+        from urllib.error import HTTPError
+        from urllib.request import Request, urlopen
+
+        req = Request(
+            f"{base}{path}",
+            data=json.dumps(payload).encode("utf-8") if payload is not None else None,
+            headers={"Content-Type": "application/json"},
+            method="POST" if payload is not None else "GET",
+        )
+        try:
+            with urlopen(req) as r:
+                return r.status, json.loads(r.read().decode("utf-8"))
+        except HTTPError as exc:
+            body = exc.read().decode("utf-8")
+            return exc.code, (json.loads(body) if body.startswith("{") else {})
+
+    def _wait_exit_idle(self, base: str) -> None:
+        for _ in range(200):
+            _, st = self._http(base, "/api/guard")
+            if st["exit_gate"]["online"] and not st["exit_gate"]["busy"]:
+                return
+            time.sleep(0.05)
+        self.fail("Cổng ra mô phỏng không trở về trạng thái rảnh")
+
+    def test_guard_api_hold_reject_manual_open_and_shift(self) -> None:
+        app, base, stop = self._start_web(classic_ui=True)
+        try:
+            # Mở ca, xe lạ ra -> bị giữ, /api/guard trả lượt chờ
+            code, opened = self._http(base, "/api/shift/open", {"actor": "Bảo vệ A"})
+            self.assertEqual(code, 200)
+            shift_id = opened["shift_id"]
+            code, out = self._http(base, "/api/exit", {"plate": "51K00001"})
+            self.assertEqual(code, 200)
+            self.assertFalse(out["ok"])
+            _, st = self._http(base, "/api/guard?actor=B%E1%BA%A3o%20v%E1%BB%87%20A")
+            self.assertEqual(len(st["holds"]), 1)
+            hold = st["holds"][0]
+            self.assertEqual((hold["hold_code"], hold["plate"], hold["customer_kind"]), ("KHONG_CO_LUOT_VAO", "51K00001", "UNKNOWN"))
+            self.assertEqual(st["current"]["visit_id"], hold["visit_id"])
+            self.assertEqual(st["shift"]["shift_id"], shift_id)
+
+            # Thiếu tên bảo vệ -> 400; từ chối hợp lệ -> hết lượt chờ, có nhật ký
+            code, _ = self._http(base, "/api/guard/reject", {"visit_id": hold["visit_id"], "actor": ""})
+            self.assertEqual(code, 400)
+            code, rej = self._http(base, "/api/guard/reject", {"visit_id": hold["visit_id"], "actor": "Bảo vệ A", "reason": "Không giấy tờ"})
+            self.assertEqual((code, rej["ok"]), (200, True))
+            _, st = self._http(base, "/api/guard")
+            self.assertEqual(st["holds"], [])
+
+            # Xe vào rồi ra hợp lệ -> tự mở (chế độ LAI)
+            code, ent = self._http(base, "/api/entry", {"plate": "30A12345"})
+            self.assertTrue(ent["ok"], ent)
+            for _ in range(200):
+                _, st = self._http(base, "/api/guard")
+                if any(p["plate"] == "30A12345" for p in st["parked"]):
+                    break
+                time.sleep(0.05)
+            self.assertTrue(any(p["plate"] == "30A12345" for p in st["parked"]))
+            self._wait_exit_idle(base)
+            code, out = self._http(base, "/api/exit", {"plate": "30A12345"})
+            self.assertTrue(out["ok"], out)
+            self._wait_exit_idle(base)
+
+            # Mở thủ công bắt buộc lý do
+            code, _ = self._http(base, "/api/guard/manual-open", {"actor": "Bảo vệ A", "reason": ""})
+            self.assertEqual(code, 400)
+            code, man = self._http(base, "/api/guard/manual-open", {"actor": "Bảo vệ A", "reason": "Xe ưu tiên"})
+            self.assertTrue(man["ok"], man)
+            self._wait_exit_idle(base)
+
+            _, ev = self._http(base, "/api/events?limit=50")
+            kinds = {e["kind"] for e in ev["events"]}
+            self.assertTrue({"SHIFT_OPEN", "EXIT_HOLD", "REJECT_EXIT", "MANUAL_OPEN"} <= kinds, kinds)
+
+            # Bảng giá: ghi nhật ký khi đổi; giá trị âm bị từ chối
+            code, tar = self._http(base, "/api/tariff", {"tariff": {"base_fee": 6000}, "actor": "Quản lý"})
+            self.assertEqual((code, tar["tariff"]["base_fee"]), (200, 6000))
+            code, _ = self._http(base, "/api/tariff", {"tariff": {"base_fee": -1}})
+            self.assertEqual(code, 400)
+
+            # Kết ca: 2 xe đã ra (khách lượt + mở thủ công)
+            code, closed = self._http(base, "/api/shift/close", {"shift_id": shift_id, "counted_cash": 5000, "note": ""})
+            self.assertEqual(code, 200)
+            self.assertEqual(closed["shift"]["vehicle_count"], 2)
+            _, shifts = self._http(base, "/api/shifts")
+            self.assertEqual(shifts["shifts"][0]["shift_id"], shift_id)
+
+            # Ảnh lượt chưa có -> 404
+            from urllib.error import HTTPError
+            from urllib.request import urlopen
+            with self.assertRaises(HTTPError) as ctx:
+                urlopen(f"{base}/api/snapshot/999.jpg")
+            self.assertEqual(ctx.exception.code, 404)
+        finally:
+            stop()
+
+    @unittest.skipUnless(
+        (Path(__file__).resolve().parent.parent / "parkhub-web" / "dist" / "index.html").is_file(),
+        "Chưa build parkhub-web/dist",
+    )
+    def test_react_dist_is_served(self) -> None:
+        from urllib.request import urlopen
+
+        app, base, stop = self._start_web(classic_ui=False)
+        try:
+            with urlopen(f"{base}/") as resp:
+                html = resp.read()
+            self.assertIn(b'<div id="root">', html)
+            with urlopen(f"{base}/guard") as resp:  # route của SPA trả về index.html
+                self.assertIn(b'<div id="root">', resp.read())
+        finally:
+            stop()
 
 
 if __name__ == "__main__":

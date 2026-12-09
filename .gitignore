@@ -18,7 +18,9 @@ models_ocr/user_network/
 Thumbs.db
 .vscode/
 
-# React / Vite frontend
+# React / Vite frontend (dist/ được commit để Pi 3B không cần cài Node.js)
 parkhub-web/node_modules/
-parkhub-web/dist/
 *.tsbuildinfo
+
+# Ảnh chụp lượt xe vào/ra do web_bao_ve.py lưu khi chạy
+snapshots/

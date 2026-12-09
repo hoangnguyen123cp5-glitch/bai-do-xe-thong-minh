@@ -16,6 +16,13 @@ export interface GateCameraPairProps {
   isMismatch: boolean;
   onCameraOnlineChange?: (online: boolean) => void;
   onOcrPlateDetected?: (plate: string) => void;
+  /** true: biển đọc được gửi thẳng vào bộ điều phối (luồng cổng ra thật) */
+  autoDispatch?: boolean;
+  defaultSourceMode?: CameraSourceMode;
+  /** Ảnh thật lưu lúc xe vào (/api/snapshot/<id>.jpg) */
+  entryImageUrl?: string | null;
+  /** true: được phép vẽ ảnh minh họa khi chưa có ảnh thật (chế độ DEMO) */
+  entryIsDemo?: boolean;
 }
 
 interface MockFrameSvgProps {
@@ -171,9 +178,15 @@ export function GateCameraPair({
   isMismatch,
   onCameraOnlineChange,
   onOcrPlateDetected,
+  autoDispatch = false,
+  defaultSourceMode = "live_local",
+  entryImageUrl = null,
+  entryIsDemo = true,
 }: GateCameraPairProps) {
   const [sourceMode, setSourceMode] =
-    React.useState<CameraSourceMode>("live_local");
+    React.useState<CameraSourceMode>(defaultSourceMode);
+  const [entryImageFailed, setEntryImageFailed] = React.useState(false);
+  React.useEffect(() => setEntryImageFailed(false), [entryImageUrl]);
   const [devices, setDevices] = React.useState<MediaDeviceInfo[]>([]);
   const [selectedDeviceId, setSelectedDeviceId] = React.useState<string>("");
   const [streamError, setStreamError] = React.useState<string | null>(null);
@@ -286,7 +299,7 @@ export function GateCameraPair({
         enable: true,
         camera: 0,
         lane: "out",
-        auto_dispatch: false,
+        auto_dispatch: autoDispatch,
       }),
     }).catch(() => undefined);
 
@@ -326,7 +339,7 @@ export function GateCameraPair({
       active = false;
       window.clearInterval(timer);
     };
-  }, [sourceMode, onCameraOnlineChange, onOcrPlateDetected]);
+  }, [sourceMode, onCameraOnlineChange, onOcrPlateDetected, autoDispatch]);
 
   React.useEffect(() => {
     if (sourceMode === "mock") {
@@ -359,7 +372,7 @@ export function GateCameraPair({
           filename: "guard_live_capture.jpg",
           data_url: dataUrl,
           lane: "out",
-          auto_dispatch: false,
+          auto_dispatch: autoDispatch,
         }),
       });
       if (!res.ok) throw new Error("ocr_failed");
@@ -609,13 +622,30 @@ export function GateCameraPair({
           </div>
 
           <div className="relative aspect-[16/10] w-full bg-[#1F1A1C]">
-            <MockVehicleSvg
-              variant="entry"
-              plate={entryPlate}
-              twoLine={entryTwoLine}
-              caption={entryCaption}
-              isMismatch={isMismatch}
-            />
+            {entryImageUrl && !entryImageFailed ? (
+              <img
+                src={entryImageUrl}
+                alt={`${entryCaption} - Biển số ${entryPlate}`}
+                className="h-full w-full object-contain"
+                onError={() => setEntryImageFailed(true)}
+              />
+            ) : entryIsDemo ? (
+              <MockVehicleSvg
+                variant="entry"
+                plate={entryPlate}
+                twoLine={entryTwoLine}
+                caption={entryCaption}
+                isMismatch={isMismatch}
+              />
+            ) : (
+              <div className="flex h-full w-full items-center justify-center px-6 text-center text-[18px] font-semibold text-[#CFC5C9]">
+                {!exitPlate || exitPlate === "—"
+                  ? "Chưa có xe ở cổng ra."
+                  : !entryPlate
+                  ? "Không tìm thấy lượt vào để đối chiếu."
+                  : "Lượt vào này không có ảnh (xe vào bằng thẻ RFID hoặc nhập tay)."}
+              </div>
+            )}
           </div>
 
           <div className="flex items-center justify-between border-t border-[#ECE6E8] bg-[#FFFFFF] px-3.5 py-2.5">

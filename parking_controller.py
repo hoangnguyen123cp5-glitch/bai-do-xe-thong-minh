@@ -39,6 +39,14 @@ from modbus_rtu import (
     compute_available_mask,
     normalize_rfid_uid,
 )
+from bang_gia import (
+    DEFAULT_TARIFF,
+    KIND_MONTHLY_EXPIRED,
+    KIND_MONTHLY_VALID,
+    KIND_UNKNOWN,
+    KIND_VISITOR,
+    compute_parking_fee,
+)
 
 
 VISIT_RESERVED = "RESERVED"
@@ -49,6 +57,27 @@ VISIT_EXIT_OPENING = "EXIT_OPENING"
 VISIT_EXITED = "EXITED"
 VISIT_CANCELLED = "CANCELLED"
 VISIT_CHECK_REQUIRED = "CHECK_REQUIRED"
+VISIT_EXIT_HOLD = "EXIT_HOLD"  # Xe ở cổng ra bị giữ barie, chờ bảo vệ quyết định trên /guard
+
+# Loại sự kiện nhật ký vận hành (bảng events)
+EV_EXIT_HOLD = "EXIT_HOLD"
+EV_EXIT_APPROVED = "EXIT_APPROVED"
+EV_MISMATCH_RESOLVE = "MISMATCH_RESOLVE"
+EV_REJECT_EXIT = "REJECT_EXIT"
+EV_PLATE_EDIT = "PLATE_EDIT"
+EV_MANUAL_OPEN = "MANUAL_OPEN"
+EV_LOST_TICKET = "LOST_TICKET"
+EV_AUTO_CANCEL_HOLD = "AUTO_CANCEL_HOLD"
+EV_SHIFT_OPEN = "SHIFT_OPEN"
+EV_SHIFT_CLOSE = "SHIFT_CLOSE"
+EV_TARIFF_CHANGE = "TARIFF_CHANGE"
+
+# Mã lý do giữ barie cổng ra (ghi ở đầu note dạng "[MÃ] mô tả")
+HOLD_MISMATCH = "LECH_BIEN"
+HOLD_NO_ENTRY = "KHONG_CO_LUOT_VAO"
+HOLD_PASS_EXPIRED = "VE_HET_HAN"
+HOLD_PAYMENT = "CHO_THU_PHI"
+HOLD_PLATE_FIXED = "DA_SUA_BIEN"
 
 
 @dataclass(frozen=True)
@@ -65,6 +94,9 @@ class VisitRecord:
     exit_time: float | None
     note: str
     rfid_uid: str = ""
+    link_visit_id: int = 0   # Lượt ra: id lượt vào tương ứng (0 = chưa xác định)
+    fee: int = 0             # Phí đã/ phải thu cho lượt ra (đ)
+    customer_kind: str = ""  # MONTHLY_VALID / MONTHLY_EXPIRED / VISITOR / UNKNOWN
 
 
 @dataclass(frozen=True)
@@ -141,9 +173,57 @@ class ParkingStore:
         visit_cols = {r["name"] for r in self._conn.execute("PRAGMA table_info(visits)").fetchall()}
         if "rfid_uid" not in visit_cols:
             self._conn.execute("ALTER TABLE visits ADD COLUMN rfid_uid TEXT NOT NULL DEFAULT ''")
+        for col, ddl in (
+            ("link_visit_id", "INTEGER NOT NULL DEFAULT 0"),
+            ("fee", "INTEGER NOT NULL DEFAULT 0"),
+            ("customer_kind", "TEXT NOT NULL DEFAULT ''"),
+        ):
+            if col not in visit_cols:
+                self._conn.execute(f"ALTER TABLE visits ADD COLUMN {col} {ddl}")
         dev_cols = {r["name"] for r in self._conn.execute("PRAGMA table_info(devices)").fetchall()}
         if "last_rfid_seq" not in dev_cols:
             self._conn.execute("ALTER TABLE devices ADD COLUMN last_rfid_seq INTEGER NOT NULL DEFAULT 0")
+        # Bảng vận hành cho /guard và /admin: nhật ký sự kiện, ca trực, vé tháng, cấu hình giá.
+        self._conn.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS events (
+                event_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                ts REAL NOT NULL,
+                unit_id INTEGER NOT NULL DEFAULT 0,
+                kind TEXT NOT NULL,
+                plate TEXT NOT NULL DEFAULT '',
+                visit_id INTEGER NOT NULL DEFAULT 0,
+                actor TEXT NOT NULL DEFAULT '',
+                reason TEXT NOT NULL DEFAULT '',
+                amount INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE INDEX IF NOT EXISTS idx_events_ts ON events (ts);
+
+            CREATE TABLE IF NOT EXISTS shifts (
+                shift_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                actor TEXT NOT NULL,
+                opened_at REAL NOT NULL,
+                closed_at REAL,
+                vehicle_count INTEGER NOT NULL DEFAULT 0,
+                system_cash INTEGER NOT NULL DEFAULT 0,
+                counted_cash INTEGER,
+                note TEXT NOT NULL DEFAULT ''
+            );
+
+            CREATE TABLE IF NOT EXISTS monthly_passes (
+                pass_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                plate TEXT NOT NULL DEFAULT '',
+                rfid_uid TEXT NOT NULL DEFAULT '',
+                owner TEXT NOT NULL DEFAULT '',
+                valid_until REAL NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS settings (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            );
+            """
+        )
         with self.transaction():
             for slot_id in SLOTS:
                 self._conn.execute(
@@ -197,6 +277,9 @@ class ParkingStore:
             exit_time=float(row["exit_time"]) if row["exit_time"] is not None else None,
             note=str(row["note"]),
             rfid_uid=str(row["rfid_uid"]) if "rfid_uid" in keys else "",
+            link_visit_id=int(row["link_visit_id"] or 0) if "link_visit_id" in keys else 0,
+            fee=int(row["fee"] or 0) if "fee" in keys else 0,
+            customer_kind=str(row["customer_kind"] or "") if "customer_kind" in keys else "",
         )
 
     def get_visit(self, visit_id: int) -> VisitRecord | None:
@@ -274,6 +357,217 @@ class ParkingStore:
         words = json.loads(str(row["pending_words"]))
         sent_at = float(row["pending_sent_at"]) if row["pending_sent_at"] is not None else None
         return HoldingCommand.from_words(words), sent_at, int(row["pending_retries"])
+
+    # ---------- Lượt chờ ở cổng ra, xe đang đỗ ----------
+    def list_exit_holds(self) -> list[VisitRecord]:
+        rows = self._conn.execute(
+            "SELECT * FROM visits WHERE direction = 'OUT' AND state = ? ORDER BY visit_id DESC",
+            (VISIT_EXIT_HOLD,),
+        ).fetchall()
+        return [self._row_to_visit(r) for r in rows]
+
+    def count_exit_holds(self) -> int:
+        row = self._conn.execute(
+            "SELECT COUNT(*) AS n FROM visits WHERE direction = 'OUT' AND state = ?",
+            (VISIT_EXIT_HOLD,),
+        ).fetchone()
+        return int(row["n"])
+
+    def find_open_in_visit(self, rfid_uid: str = "", plate: str = "") -> sqlite3.Row | None:
+        """Lượt vào chưa ra khỏi bãi: ưu tiên khớp theo thẻ RFID, sau đó theo biển số."""
+        states = (VISIT_PARKED, VISIT_PASSED_GATE, VISIT_CHECK_REQUIRED)
+        uid = normalize_rfid_uid(rfid_uid) if rfid_uid else ""
+        if uid:
+            row = self._conn.execute(
+                "SELECT * FROM visits WHERE direction = 'IN' AND rfid_uid = ? AND exit_time IS NULL "
+                "AND state IN (?, ?, ?) ORDER BY visit_id DESC LIMIT 1",
+                (uid, *states),
+            ).fetchone()
+            if row is not None:
+                return row
+        if plate:
+            return self._conn.execute(
+                "SELECT * FROM visits WHERE direction = 'IN' AND plate = ? AND exit_time IS NULL "
+                "AND state IN (?, ?, ?) ORDER BY visit_id DESC LIMIT 1",
+                (plate, *states),
+            ).fetchone()
+        return None
+
+    def list_open_in_visits(self) -> list[VisitRecord]:
+        rows = self._conn.execute(
+            "SELECT * FROM visits WHERE direction = 'IN' AND exit_time IS NULL AND state IN (?, ?, ?) "
+            "ORDER BY visit_id DESC",
+            (VISIT_PARKED, VISIT_PASSED_GATE, VISIT_CHECK_REQUIRED),
+        ).fetchall()
+        return [self._row_to_visit(r) for r in rows]
+
+    def list_recent_exits(self, limit: int = 5) -> list[VisitRecord]:
+        rows = self._conn.execute(
+            "SELECT * FROM visits WHERE direction = 'OUT' ORDER BY visit_id DESC LIMIT ?",
+            (limit,),
+        ).fetchall()
+        return [self._row_to_visit(r) for r in rows]
+
+    # ---------- Cấu hình giá ----------
+    def get_tariff(self) -> dict[str, int]:
+        tariff = dict(DEFAULT_TARIFF)
+        for row in self._conn.execute("SELECT key, value FROM settings WHERE key LIKE 'tariff.%'").fetchall():
+            key = str(row["key"])[len("tariff."):]
+            if key in tariff:
+                try:
+                    tariff[key] = int(row["value"])
+                except ValueError:
+                    pass
+        return tariff
+
+    def set_tariff(self, values: dict[str, int]) -> dict[str, int]:
+        with self.transaction() as conn:
+            for key, val in values.items():
+                if key not in DEFAULT_TARIFF:
+                    raise ValueError(f"Khóa bảng giá không hợp lệ: {key}")
+                ival = int(val)
+                if ival < 0:
+                    raise ValueError(f"Giá trị âm không hợp lệ: {key}={ival}")
+                conn.execute(
+                    "INSERT INTO settings (key, value) VALUES (?, ?) "
+                    "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                    (f"tariff.{key}", str(ival)),
+                )
+        return self.get_tariff()
+
+    # ---------- Vé tháng ----------
+    def find_monthly_pass(self, plate: str = "", rfid_uid: str = "") -> sqlite3.Row | None:
+        uid = normalize_rfid_uid(rfid_uid) if rfid_uid else ""
+        conds, params = [], []
+        if plate:
+            conds.append("plate = ?")
+            params.append(plate)
+        if uid:
+            conds.append("rfid_uid = ?")
+            params.append(uid)
+        if not conds:
+            return None
+        return self._conn.execute(
+            f"SELECT * FROM monthly_passes WHERE {' OR '.join(conds)} ORDER BY valid_until DESC LIMIT 1",
+            params,
+        ).fetchone()
+
+    def add_monthly_pass(self, plate: str, rfid_uid: str, owner: str, valid_until: float) -> int:
+        uid = normalize_rfid_uid(rfid_uid) if rfid_uid else ""
+        if not plate and not uid:
+            raise ValueError("Vé tháng cần ít nhất biển số hoặc mã thẻ")
+        with self.transaction() as conn:
+            cur = conn.execute(
+                "INSERT INTO monthly_passes (plate, rfid_uid, owner, valid_until) VALUES (?, ?, ?, ?)",
+                (plate, uid, owner, valid_until),
+            )
+            return int(cur.lastrowid)
+
+    def list_monthly_passes(self) -> list[dict]:
+        rows = self._conn.execute("SELECT * FROM monthly_passes ORDER BY valid_until DESC").fetchall()
+        return [dict(r) for r in rows]
+
+    # ---------- Nhật ký sự kiện ----------
+    def add_event(
+        self,
+        kind: str,
+        *,
+        ts: float,
+        unit_id: int = 0,
+        plate: str = "",
+        visit_id: int = 0,
+        actor: str = "",
+        reason: str = "",
+        amount: int = 0,
+        conn: sqlite3.Connection | None = None,
+    ) -> int:
+        sql = (
+            "INSERT INTO events (ts, unit_id, kind, plate, visit_id, actor, reason, amount) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)"
+        )
+        params = (ts, unit_id, kind, plate, visit_id, actor, reason, int(amount))
+        if conn is not None:
+            return int(conn.execute(sql, params).lastrowid)
+        with self.transaction() as c:
+            return int(c.execute(sql, params).lastrowid)
+
+    def list_events(self, limit: int = 100, kind: str = "", actor: str = "") -> list[dict]:
+        conds, params = [], []
+        if kind:
+            conds.append("kind = ?")
+            params.append(kind)
+        if actor:
+            conds.append("actor = ?")
+            params.append(actor)
+        where = f"WHERE {' AND '.join(conds)}" if conds else ""
+        rows = self._conn.execute(
+            f"SELECT * FROM events {where} ORDER BY event_id DESC LIMIT ?",
+            (*params, limit),
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+    # ---------- Ca trực & đối soát tiền ----------
+    def get_open_shift(self, actor: str) -> sqlite3.Row | None:
+        return self._conn.execute(
+            "SELECT * FROM shifts WHERE actor = ? AND closed_at IS NULL ORDER BY shift_id DESC LIMIT 1",
+            (actor,),
+        ).fetchone()
+
+    def open_shift(self, actor: str, ts: float) -> int:
+        if not actor:
+            raise ValueError("Thiếu tên người trực")
+        existing = self.get_open_shift(actor)
+        if existing is not None:
+            return int(existing["shift_id"])
+        with self.transaction() as conn:
+            cur = conn.execute("INSERT INTO shifts (actor, opened_at) VALUES (?, ?)", (actor, ts))
+            shift_id = int(cur.lastrowid)
+            self.add_event(EV_SHIFT_OPEN, ts=ts, actor=actor, reason=f"Mở ca #{shift_id}", conn=conn)
+            return shift_id
+
+    def shift_totals(self, opened_at: float, until: float) -> tuple[int, int]:
+        """Số xe ra và tổng tiền hệ thống tính cho các lượt ra đã qua cổng trong khoảng thời gian."""
+        row = self._conn.execute(
+            "SELECT COUNT(*) AS n, COALESCE(SUM(fee), 0) AS cash FROM visits "
+            "WHERE direction = 'OUT' AND state = ? AND exit_time >= ? AND exit_time <= ?",
+            (VISIT_EXITED, opened_at, until),
+        ).fetchone()
+        return int(row["n"]), int(row["cash"])
+
+    def close_shift(self, shift_id: int, counted_cash: int, note: str, ts: float) -> dict:
+        row = self._conn.execute("SELECT * FROM shifts WHERE shift_id = ?", (shift_id,)).fetchone()
+        if row is None:
+            raise ValueError(f"Không tìm thấy ca #{shift_id}")
+        if row["closed_at"] is not None:
+            raise ValueError(f"Ca #{shift_id} đã kết thúc trước đó")
+        count, cash = self.shift_totals(float(row["opened_at"]), ts)
+        with self.transaction() as conn:
+            conn.execute(
+                "UPDATE shifts SET closed_at = ?, vehicle_count = ?, system_cash = ?, counted_cash = ?, note = ? "
+                "WHERE shift_id = ?",
+                (ts, count, cash, int(counted_cash), note, shift_id),
+            )
+            diff = int(counted_cash) - cash
+            self.add_event(
+                EV_SHIFT_CLOSE,
+                ts=ts,
+                actor=str(row["actor"]),
+                reason=f"Kết ca #{shift_id}: {count} xe, hệ thống {cash} đ, thực đếm {int(counted_cash)} đ, lệch {diff} đ. {note}".strip(),
+                amount=int(counted_cash),
+                conn=conn,
+            )
+        out = dict(self._conn.execute("SELECT * FROM shifts WHERE shift_id = ?", (shift_id,)).fetchone())
+        out["discrepancy"] = int(counted_cash) - cash
+        return out
+
+    def list_shifts(self, limit: int = 50) -> list[dict]:
+        rows = self._conn.execute("SELECT * FROM shifts ORDER BY shift_id DESC LIMIT ?", (limit,)).fetchall()
+        out = []
+        for r in rows:
+            d = dict(r)
+            d["discrepancy"] = (int(d["counted_cash"]) - int(d["system_cash"])) if d["counted_cash"] is not None else None
+            out.append(d)
+        return out
 
     def set_next_visit_id_floor(self, next_visit_id: int) -> None:
         """Đặt giá trị khởi đầu của AUTOINCREMENT (hữu ích khi chạy kịch bản mẫu/đối chiếu)."""
@@ -667,7 +961,14 @@ class ParkingController:
             # Ưu tiên khớp theo thẻ RFID nếu có, sau đó khớp theo biển số.
             v_rfid = str(visit["rfid_uid"]) if "rfid_uid" in visit.keys() else ""
             in_visit = None
-            if v_rfid:
+            link_id = int(visit["link_visit_id"] or 0) if "link_visit_id" in visit.keys() else 0
+            if link_id:
+                in_visit = conn.execute(
+                    "SELECT visit_id, slot_id, reserved FROM visits "
+                    "WHERE visit_id = ? AND direction = 'IN' AND exit_time IS NULL",
+                    (link_id,),
+                ).fetchone()
+            if in_visit is None and v_rfid:
                 in_visit = conn.execute(
                     "SELECT visit_id, slot_id, reserved FROM visits "
                     "WHERE direction = 'IN' AND rfid_uid = ? AND exit_time IS NULL "
@@ -1127,7 +1428,8 @@ class ParkingController:
         else:
             dev = self.store.get_device_row(UNIT_EXIT)
             _, _, _, _, avail_count = self.current_masks(now)
-            led_mode = LED_WAIT_CHECK if int(dev["needs_check"]) else LED_AVAILABLE
+            has_hold = self.store.count_exit_holds() > 0
+            led_mode = LED_WAIT_CHECK if (int(dev["needs_check"]) or has_hold) else LED_AVAILABLE
             sig = (led_mode, avail_count)
             if self._last_idle_signature.get(unit_id) == sig and snap.led_shown == led_mode:
                 return
@@ -1208,21 +1510,25 @@ class ParkingController:
         # Cổng ra (UNIT_EXIT)
         in_visit = self.store.find_active_in_visit_by_rfid(uid)
         if in_visit is None:
-            msg = f"Cảnh báo cổng ra: Thẻ RFID {uid} không có lượt xe nào đang đỗ trong bãi!"
-            self._log(msg)
-            self._queue_and_send_led(UNIT_EXIT, 0, LED_WAIT_CHECK, 0)
-            return DispatchOutcome(False, 0, 0, LED_WAIT_CHECK, msg)
+            paired_plate = self._pop_fresh_pending(self.pending_plate, UNIT_EXIT, now)
+            return self._create_exit_hold(
+                paired_plate,
+                uid,
+                HOLD_NO_ENTRY,
+                f"Thẻ RFID {uid} không có lượt xe nào đang đỗ trong bãi",
+                link_visit_id=0,
+            )
 
         paired_plate = self._pop_fresh_pending(self.pending_plate, UNIT_EXIT, now)
         if paired_plate:
             if not in_visit.plate.startswith("THE-") and paired_plate != in_visit.plate:
-                msg = (
-                    f"CẢNH BÁO AN NINH: Thẻ {uid} đăng ký biển {in_visit.plate} "
-                    f"nhưng xe tại cổng ra mang biển {paired_plate}!"
+                return self._create_exit_hold(
+                    paired_plate,
+                    uid,
+                    HOLD_MISMATCH,
+                    f"Thẻ {uid} đăng ký biển {in_visit.plate} nhưng xe tại cổng ra mang biển {paired_plate}",
+                    link_visit_id=in_visit.visit_id,
                 )
-                self._log(msg)
-                self._queue_and_send_led(UNIT_EXIT, 0, LED_WAIT_CHECK, 0)
-                return DispatchOutcome(False, in_visit.visit_id, in_visit.slot_id, LED_WAIT_CHECK, msg)
             return self.handle_exit_plate(in_visit.plate, rfid_uid=uid)
 
         if self.auth_mode == "combined" and not in_visit.plate.startswith("THE-"):
@@ -1255,18 +1561,21 @@ class ParkingController:
         if paired_uid:
             in_visit = self.store.find_active_in_visit_by_rfid(paired_uid)
             if in_visit is None:
-                msg = f"Cảnh báo cổng ra: Thẻ {paired_uid} không có lượt xe đang đỗ!"
-                self._log(msg)
-                self._queue_and_send_led(UNIT_EXIT, 0, LED_WAIT_CHECK, 0)
-                return DispatchOutcome(False, 0, 0, LED_WAIT_CHECK, msg)
-            if not in_visit.plate.startswith("THE-") and in_visit.plate != plate:
-                msg = (
-                    f"CẢNH BÁO AN NINH: Thẻ {paired_uid} đăng ký biển {in_visit.plate} "
-                    f"nhưng camera cổng ra đọc được {plate}!"
+                return self._create_exit_hold(
+                    plate,
+                    paired_uid,
+                    HOLD_NO_ENTRY,
+                    f"Thẻ {paired_uid} không có lượt xe đang đỗ",
+                    link_visit_id=0,
                 )
-                self._log(msg)
-                self._queue_and_send_led(UNIT_EXIT, 0, LED_WAIT_CHECK, 0)
-                return DispatchOutcome(False, in_visit.visit_id, in_visit.slot_id, LED_WAIT_CHECK, msg)
+            if not in_visit.plate.startswith("THE-") and in_visit.plate != plate:
+                return self._create_exit_hold(
+                    plate,
+                    paired_uid,
+                    HOLD_MISMATCH,
+                    f"Thẻ {paired_uid} đăng ký biển {in_visit.plate} nhưng camera cổng ra đọc được {plate}",
+                    link_visit_id=in_visit.visit_id,
+                )
             return self.handle_exit_plate(plate, rfid_uid=paired_uid)
 
         if self.auth_mode == "combined":
@@ -1479,8 +1788,51 @@ class ParkingController:
             )
         return self._transmit_pending(UNIT_ENTRANCE, now)
 
+    # ===================== CỔNG RA — CHẾ ĐỘ LAI =====================
+    def _exit_gate_block_reason(self, snap: InputSnapshot | None, now: float) -> str:
+        """Trả về lý do cổng ra chưa nhận lệnh mở mới (chuỗi rỗng = sẵn sàng)."""
+        dev = self.store.get_device_row(UNIT_EXIT)
+        if snap is None or not self.unit_is_fresh(UNIT_EXIT, now):
+            return "Mất liên lạc với thiết bị 02 (cổng ra)."
+        if int(dev["needs_check"]):
+            return f"Cổng ra đang chờ kiểm tra: {dev['check_reason']}"
+        if snap.active_visit != 0 or snap.gate_state != GATE_CLOSED:
+            return f"Cổng ra đang bận xử lý lượt {snap.active_visit}."
+        if self.store.get_pending_command(UNIT_EXIT) is not None:
+            return "Đang chờ xác nhận lệnh trước đó trên thiết bị 02."
+        return ""
+
+    def classify_exit(
+        self, in_visit: sqlite3.Row | VisitRecord | None, plate: str, uid: str, wall_now: float
+    ) -> tuple[str, int]:
+        """Phân loại khách tại cổng ra và tính phí theo bảng giá hiện hành."""
+        tariff = self.store.get_tariff()
+        if in_visit is None:
+            pass_row = self.store.find_monthly_pass(plate, uid)
+            if pass_row is not None and float(pass_row["valid_until"]) >= wall_now:
+                return KIND_MONTHLY_VALID, 0
+            return KIND_UNKNOWN, 0
+        if isinstance(in_visit, VisitRecord):
+            in_plate, in_uid = in_visit.plate, in_visit.rfid_uid
+            start = in_visit.entry_time or in_visit.created_at
+        else:
+            in_plate, in_uid = str(in_visit["plate"]), str(in_visit["rfid_uid"])
+            start = in_visit["entry_time"] if in_visit["entry_time"] is not None else in_visit["created_at"]
+        fee = compute_parking_fee(wall_now - float(start), tariff)
+        pass_row = self.store.find_monthly_pass(in_plate, uid or in_uid)
+        if pass_row is not None:
+            if float(pass_row["valid_until"]) >= wall_now:
+                return KIND_MONTHLY_VALID, 0
+            return KIND_MONTHLY_EXPIRED, fee
+        return KIND_VISITOR, fee
+
     def handle_exit_plate(self, plate: str, *, rfid_uid: str = "") -> DispatchOutcome:
-        """Xác nhận biển tại cổng ra: tạo lượt ra và gửi FC16 mở cổng tới thiết bị 02."""
+        """Xác nhận biển tại cổng ra theo chế độ LAI.
+
+        - Khớp lượt vào (vé tháng còn hạn hoặc khách lượt) -> tạo lượt ra và gửi FC16 mở cổng 02 ngay.
+        - Không có lượt vào, vé tháng hết hạn, hoặc (khi bật hold_for_payment) khách lượt phải trả phí
+          -> GIỮ barie đóng, tạo lượt EXIT_HOLD để bảo vệ quyết định trên màn /guard.
+        """
         plate = plate.strip().upper()
         if not plate:
             raise ValueError("Biển số không được để trống")
@@ -1489,58 +1841,109 @@ class ParkingController:
         snap = self.poll_unit(UNIT_EXIT, sync_idle_led=False, process_rfid=False)
         now = self._now()
         wall_now = self._wall_now()
-        dev = self.store.get_device_row(UNIT_EXIT)
 
         if not uid:
             uid = self._pop_fresh_pending(self.pending_rfid, UNIT_EXIT, now)
         self.pending_plate.pop(UNIT_EXIT, None)
 
-        if snap is None or not self.unit_is_fresh(UNIT_EXIT, now):
-            return DispatchOutcome(
-                False, 0, 0, LED_WAIT_CHECK, "Mất liên lạc với thiết bị 02 (cổng ra)."
+        block = self._exit_gate_block_reason(snap, now)
+        if block:
+            if snap is not None and int(self.store.get_device_row(UNIT_EXIT)["needs_check"]):
+                self._sync_idle_led_if_needed(UNIT_EXIT, now)
+            led = LED_WAIT_CHECK if (snap is None or "kiểm tra" in block or "liên lạc" in block) else snap.led_shown
+            return DispatchOutcome(False, 0, 0, led, block)
+
+        in_visit = self.store.find_open_in_visit(uid, plate)
+        kind, fee = self.classify_exit(in_visit, plate, uid, wall_now)
+        tariff = self.store.get_tariff()
+        link_id = int(in_visit["visit_id"]) if in_visit is not None else 0
+
+        if in_visit is None:
+            return self._create_exit_hold(
+                plate, uid, HOLD_NO_ENTRY, f"Không tìm thấy lượt vào đang mở cho biển {plate}", link_visit_id=0
             )
-        if int(dev["needs_check"]):
-            self._sync_idle_led_if_needed(UNIT_EXIT, now)
-            return DispatchOutcome(
-                False, 0, 0, LED_WAIT_CHECK, f"Cổng ra đang chờ kiểm tra: {dev['check_reason']}"
+        if kind == KIND_MONTHLY_EXPIRED:
+            return self._create_exit_hold(
+                plate, uid, HOLD_PASS_EXPIRED, f"Vé tháng của xe {plate} đã hết hạn", link_visit_id=link_id
             )
-        if snap.active_visit != 0 or snap.gate_state != GATE_CLOSED:
-            return DispatchOutcome(
-                False, 0, 0, snap.led_shown, f"Cổng ra đang bận xử lý lượt {snap.active_visit}."
-            )
-        if self.store.get_pending_command(UNIT_EXIT) is not None:
-            return DispatchOutcome(
-                False, 0, 0, snap.led_shown, "Đang chờ xác nhận lệnh trước đó trên thiết bị 02."
+        if fee > 0 and int(tariff.get("hold_for_payment", 0)):
+            return self._create_exit_hold(
+                plate, uid, HOLD_PAYMENT, f"Khách lượt cần thu {fee} đ trước khi mở", link_visit_id=link_id
             )
 
+        rfid_tag = f", RFID:{uid}" if uid else ""
+        return self._open_exit(
+            plate,
+            uid,
+            link_visit_id=link_id,
+            kind=kind,
+            fee=fee,
+            note=f"Khớp lượt vào {link_id}{rfid_tag}",
+        )
+
+    def _open_exit(
+        self,
+        plate: str,
+        uid: str,
+        *,
+        link_visit_id: int,
+        kind: str,
+        fee: int,
+        note: str,
+        hold_visit_id: int = 0,
+        event_kind: str = "",
+        actor: str = "",
+        reason: str = "",
+    ) -> DispatchOutcome:
+        """Tạo (hoặc chuyển lượt chờ thành) lượt ra EXIT_OPENING và phát FC16 mở cổng 02."""
+        now = self._now()
+        wall_now = self._wall_now()
         with self.store.transaction() as conn:
-            in_visit = None
-            if uid:
-                in_visit = conn.execute(
-                    "SELECT visit_id, plate, slot_id, state FROM visits "
-                    "WHERE direction = 'IN' AND rfid_uid = ? AND exit_time IS NULL "
-                    "AND state IN (?, ?, ?) ORDER BY visit_id DESC LIMIT 1",
-                    (uid, VISIT_PARKED, VISIT_PASSED_GATE, VISIT_CHECK_REQUIRED),
-                ).fetchone()
-            if in_visit is None:
-                in_visit = conn.execute(
-                    "SELECT visit_id, plate, slot_id, state FROM visits "
-                    "WHERE direction = 'IN' AND plate = ? AND exit_time IS NULL "
-                    "AND state IN (?, ?, ?) ORDER BY visit_id DESC LIMIT 1",
-                    (plate, VISIT_PARKED, VISIT_PASSED_GATE, VISIT_CHECK_REQUIRED),
-                ).fetchone()
-            rfid_tag = f", RFID:{uid}" if uid else ""
-            note = (
-                f"Khớp lượt vào {in_visit['visit_id']}{rfid_tag}"
-                if in_visit is not None
-                else f"Không tìm thấy lượt vào đang mở{rfid_tag}; cho ra và lưu nhật ký"
-            )
-            cur = conn.execute(
-                "INSERT INTO visits (direction, plate, rfid_uid, slot_id, reserved, state, created_at, note) "
-                "VALUES ('OUT', ?, ?, 0, 0, ?, ?, ?)",
-                (plate, uid, VISIT_EXIT_OPENING, wall_now, note),
-            )
-            visit_id = int(cur.lastrowid)
+            if hold_visit_id:
+                conn.execute(
+                    "UPDATE visits SET state = ?, plate = ?, rfid_uid = ?, link_visit_id = ?, fee = ?, "
+                    "customer_kind = ?, note = ? WHERE visit_id = ?",
+                    (VISIT_EXIT_OPENING, plate, uid, link_visit_id, int(fee), kind, note, hold_visit_id),
+                )
+                visit_id = hold_visit_id
+            else:
+                cur = conn.execute(
+                    "INSERT INTO visits (direction, plate, rfid_uid, slot_id, reserved, state, created_at, note, "
+                    "link_visit_id, fee, customer_kind) VALUES ('OUT', ?, ?, 0, 0, ?, ?, ?, ?, ?, ?)",
+                    (plate, uid, VISIT_EXIT_OPENING, wall_now, note, link_visit_id, int(fee), kind),
+                )
+                visit_id = int(cur.lastrowid)
+            # Xe trước đó đã rời làn: các lượt chờ cũ ở cổng ra tự hủy (vẫn giữ nhật ký).
+            stale = conn.execute(
+                "SELECT visit_id, plate FROM visits WHERE direction = 'OUT' AND state = ? AND visit_id != ?",
+                (VISIT_EXIT_HOLD, visit_id),
+            ).fetchall()
+            for row in stale:
+                conn.execute(
+                    "UPDATE visits SET state = ?, note = note || ? WHERE visit_id = ?",
+                    (VISIT_CANCELLED, f" | Tự hủy: lượt ra #{visit_id} đã được mở", int(row["visit_id"])),
+                )
+                self.store.add_event(
+                    EV_AUTO_CANCEL_HOLD,
+                    ts=wall_now,
+                    unit_id=UNIT_EXIT,
+                    plate=str(row["plate"]),
+                    visit_id=int(row["visit_id"]),
+                    reason=f"Tự hủy khi mở lượt ra #{visit_id}",
+                    conn=conn,
+                )
+            if event_kind:
+                self.store.add_event(
+                    event_kind,
+                    ts=wall_now,
+                    unit_id=UNIT_EXIT,
+                    plate=plate,
+                    visit_id=visit_id,
+                    actor=actor,
+                    reason=reason,
+                    amount=int(fee),
+                    conn=conn,
+                )
             self._allocate_command_in_tx(
                 conn,
                 UNIT_EXIT,
@@ -1555,3 +1958,234 @@ class ParkingController:
         msg = f"Mở cổng ra cho biển {plate}{f' (thẻ {uid})' if uid else ''} (lượt {visit_id}, {note})."
         self._log(msg)
         return DispatchOutcome(True, visit_id, 0, LED_EXIT_INVITE, msg)
+
+    def _create_exit_hold(
+        self, plate: str, uid: str, code: str, detail: str, *, link_visit_id: int
+    ) -> DispatchOutcome:
+        """Giữ barie cổng ra và tạo lượt EXIT_HOLD chờ bảo vệ xử lý (chống tạo trùng khi camera đọc lặp)."""
+        plate = plate.strip().upper()
+        uid = normalize_rfid_uid(uid) if uid else ""
+        wall_now = self._wall_now()
+        existing = self.store.list_exit_holds()
+        for hold in existing:
+            if (plate and hold.plate == plate) or (uid and hold.rfid_uid == uid):
+                msg = f"Xe {plate or uid} vẫn đang chờ bảo vệ xử lý (lượt chờ #{hold.visit_id})."
+                return DispatchOutcome(False, hold.visit_id, 0, LED_WAIT_CHECK, msg)
+
+        in_visit = self.store.get_visit(link_visit_id) if link_visit_id else None
+        kind, fee = self.classify_exit(in_visit, plate, uid, wall_now)
+        note = f"[{code}] {detail}"
+        with self.store.transaction() as conn:
+            for hold in existing:
+                conn.execute(
+                    "UPDATE visits SET state = ?, note = note || ' | Tự hủy: xe khác tới cổng ra' WHERE visit_id = ?",
+                    (VISIT_CANCELLED, hold.visit_id),
+                )
+                self.store.add_event(
+                    EV_AUTO_CANCEL_HOLD,
+                    ts=wall_now,
+                    unit_id=UNIT_EXIT,
+                    plate=hold.plate,
+                    visit_id=hold.visit_id,
+                    reason="Tự hủy: xe khác tới cổng ra",
+                    conn=conn,
+                )
+            cur = conn.execute(
+                "INSERT INTO visits (direction, plate, rfid_uid, slot_id, reserved, state, created_at, note, "
+                "link_visit_id, fee, customer_kind) VALUES ('OUT', ?, ?, 0, 0, ?, ?, ?, ?, ?, ?)",
+                (plate, uid, VISIT_EXIT_HOLD, wall_now, note, link_visit_id, int(fee), kind),
+            )
+            visit_id = int(cur.lastrowid)
+            self.store.add_event(
+                EV_EXIT_HOLD,
+                ts=wall_now,
+                unit_id=UNIT_EXIT,
+                plate=plate,
+                visit_id=visit_id,
+                reason=note,
+                amount=int(fee),
+                conn=conn,
+            )
+        self._last_idle_signature.pop(UNIT_EXIT, None)
+        self._queue_and_send_led(UNIT_EXIT, 0, LED_WAIT_CHECK, 0)
+        msg = (
+            f"GIỮ BARIE cổng ra — {detail} (lượt chờ #{visit_id}). Chờ bảo vệ xử lý tại /guard."
+        )
+        self._log(msg)
+        return DispatchOutcome(False, visit_id, 0, LED_WAIT_CHECK, msg)
+
+    # ===================== THAO TÁC CỦA BẢO VỆ (/guard) =====================
+    def _require_hold(self, visit_id: int) -> VisitRecord:
+        hold = self.store.get_visit(visit_id)
+        if hold is None or hold.direction != "OUT" or hold.state != VISIT_EXIT_HOLD:
+            raise ValueError(f"Lượt #{visit_id} không còn ở trạng thái chờ bảo vệ xử lý")
+        return hold
+
+    def _exit_ready_or_message(self) -> str:
+        snap = self.poll_unit(UNIT_EXIT, sync_idle_led=False, process_rfid=False)
+        return self._exit_gate_block_reason(snap, self._now())
+
+    def approve_exit_hold(
+        self, visit_id: int, *, actor: str, reason: str = "", fee: int | None = None
+    ) -> DispatchOutcome:
+        """Bảo vệ cho xe đang bị giữ đi qua (đã kiểm tra giấy tờ / đã thu tiền)."""
+        if not actor:
+            raise ValueError("Thiếu tên bảo vệ thực hiện")
+        hold = self._require_hold(visit_id)
+        block = self._exit_ready_or_message()
+        if block:
+            return DispatchOutcome(False, visit_id, 0, LED_WAIT_CHECK, block)
+        code = hold.note[1:hold.note.index("]")] if hold.note.startswith("[") and "]" in hold.note else ""
+        event_kind = EV_MISMATCH_RESOLVE if code == HOLD_MISMATCH else EV_EXIT_APPROVED
+        charged = hold.fee if fee is None else int(fee)
+        if charged < 0:
+            raise ValueError("Số tiền thu không được âm")
+        why = reason.strip() or "Bảo vệ xác nhận cho qua"
+        return self._open_exit(
+            hold.plate,
+            hold.rfid_uid,
+            link_visit_id=hold.link_visit_id,
+            kind=hold.customer_kind,
+            fee=charged,
+            note=f"{hold.note} | Duyệt bởi {actor}: {why}",
+            hold_visit_id=visit_id,
+            event_kind=event_kind,
+            actor=actor,
+            reason=f"{hold.note} | {why}",
+        )
+
+    def reject_exit_hold(self, visit_id: int, *, actor: str, reason: str = "") -> None:
+        """Bảo vệ từ chối cho xe ra: giữ barie đóng, đóng lượt chờ và ghi nhật ký."""
+        if not actor:
+            raise ValueError("Thiếu tên bảo vệ thực hiện")
+        hold = self._require_hold(visit_id)
+        wall_now = self._wall_now()
+        why = reason.strip() or "Bảo vệ từ chối mở cổng"
+        with self.store.transaction() as conn:
+            conn.execute(
+                "UPDATE visits SET state = ?, note = note || ? WHERE visit_id = ?",
+                (VISIT_CANCELLED, f" | Từ chối bởi {actor}: {why}", visit_id),
+            )
+            self.store.add_event(
+                EV_REJECT_EXIT,
+                ts=wall_now,
+                unit_id=UNIT_EXIT,
+                plate=hold.plate,
+                visit_id=visit_id,
+                actor=actor,
+                reason=f"{hold.note} | {why}",
+                conn=conn,
+            )
+        self._last_idle_signature.pop(UNIT_EXIT, None)
+        self._sync_idle_led_if_needed(UNIT_EXIT, self._now())
+        self._log(f"[Bảo vệ {actor}] Từ chối xe {hold.plate or hold.rfid_uid} (lượt chờ #{visit_id}): {why}")
+
+    def correct_hold_plate(self, visit_id: int, new_plate: str, *, actor: str, reason: str) -> VisitRecord:
+        """Sửa biển số của xe đang bị giữ (OCR đọc sai) và đối chiếu lại với lượt vào."""
+        if not actor:
+            raise ValueError("Thiếu tên bảo vệ thực hiện")
+        if not reason.strip():
+            raise ValueError("Bắt buộc nhập lý do sửa biển số")
+        cleaned = "".join(ch for ch in new_plate.upper() if ch.isalnum())
+        if not cleaned:
+            raise ValueError("Biển số mới không hợp lệ")
+        hold = self._require_hold(visit_id)
+        wall_now = self._wall_now()
+        in_visit = self.store.find_open_in_visit(hold.rfid_uid, cleaned)
+        if hold.rfid_uid and in_visit is not None and str(in_visit["plate"]) != cleaned:
+            # Thẻ thuộc xe khác: vẫn là lệch biển.
+            match_note = f"[{HOLD_MISMATCH}] Thẻ {hold.rfid_uid} đăng ký biển {in_visit['plate']}, biển sau sửa {cleaned}"
+        elif in_visit is not None:
+            match_note = f"[{HOLD_PLATE_FIXED}] Đã khớp lượt vào {in_visit['visit_id']} sau khi sửa biển"
+        else:
+            match_note = f"[{HOLD_NO_ENTRY}] Không tìm thấy lượt vào cho biển {cleaned}"
+        link_id = int(in_visit["visit_id"]) if in_visit is not None else 0
+        kind, fee = self.classify_exit(in_visit, cleaned, hold.rfid_uid, wall_now)
+        with self.store.transaction() as conn:
+            conn.execute(
+                "UPDATE visits SET plate = ?, link_visit_id = ?, fee = ?, customer_kind = ?, note = ? WHERE visit_id = ?",
+                (cleaned, link_id, int(fee), kind, match_note, visit_id),
+            )
+            self.store.add_event(
+                EV_PLATE_EDIT,
+                ts=wall_now,
+                unit_id=UNIT_EXIT,
+                plate=cleaned,
+                visit_id=visit_id,
+                actor=actor,
+                reason=f"Sửa biển {hold.plate or '—'} -> {cleaned}. Lý do: {reason.strip()}",
+                conn=conn,
+            )
+        updated = self.store.get_visit(visit_id)
+        assert updated is not None
+        return updated
+
+    def manual_open_exit(self, *, actor: str, reason: str, plate: str = "") -> DispatchOutcome:
+        """Mở barie cổng ra thủ công (bắt buộc lý do). Nếu có xe đang bị giữ thì mở cho chính lượt đó."""
+        if not actor:
+            raise ValueError("Thiếu tên bảo vệ thực hiện")
+        if not reason.strip():
+            raise ValueError("Bắt buộc chọn lý do mở barie thủ công")
+        holds = self.store.list_exit_holds()
+        block = self._exit_ready_or_message()
+        if block:
+            return DispatchOutcome(False, 0, 0, LED_WAIT_CHECK, block)
+        why = f"Mở thủ công: {reason.strip()}"
+        if holds:
+            hold = holds[0]
+            return self._open_exit(
+                hold.plate,
+                hold.rfid_uid,
+                link_visit_id=hold.link_visit_id,
+                kind=hold.customer_kind,
+                fee=0,
+                note=f"{hold.note} | {why} ({actor})",
+                hold_visit_id=hold.visit_id,
+                event_kind=EV_MANUAL_OPEN,
+                actor=actor,
+                reason=why,
+            )
+        cleaned = "".join(ch for ch in plate.upper() if ch.isalnum())
+        in_visit = self.store.find_open_in_visit("", cleaned) if cleaned else None
+        return self._open_exit(
+            cleaned or "THU-CONG",
+            "",
+            link_visit_id=int(in_visit["visit_id"]) if in_visit is not None else 0,
+            kind=KIND_UNKNOWN,
+            fee=0,
+            note=f"{why} ({actor})",
+            event_kind=EV_MANUAL_OPEN,
+            actor=actor,
+            reason=why,
+        )
+
+    def lost_ticket_exit(self, in_visit_id: int, *, actor: str, identity_note: str) -> DispatchOutcome:
+        """Xử lý mất thẻ: tra lượt vào, thu phí gửi + phạt mất thẻ, ghi giấy tờ đối chiếu rồi mở cổng ra."""
+        if not actor:
+            raise ValueError("Thiếu tên bảo vệ thực hiện")
+        if not identity_note.strip():
+            raise ValueError("Bắt buộc ghi giấy tờ đã đối chiếu (CCCD/đăng ký xe)")
+        in_visit = self.store.get_visit(in_visit_id)
+        if in_visit is None or in_visit.direction != "IN" or in_visit.exit_time is not None:
+            raise ValueError(f"Lượt vào #{in_visit_id} không còn trong bãi")
+        block = self._exit_ready_or_message()
+        if block:
+            return DispatchOutcome(False, 0, 0, LED_WAIT_CHECK, block)
+        wall_now = self._wall_now()
+        kind, fee = self.classify_exit(in_visit, in_visit.plate, "", wall_now)
+        total = fee + int(self.store.get_tariff().get("lost_ticket_fee", 0))
+        why = f"Mất thẻ. Giấy tờ: {identity_note.strip()}"
+        holds = self.store.list_exit_holds()
+        hold_id = holds[0].visit_id if holds else 0
+        return self._open_exit(
+            in_visit.plate,
+            in_visit.rfid_uid,
+            link_visit_id=in_visit.visit_id,
+            kind=kind,
+            fee=total,
+            note=f"[MAT_THE] {why} ({actor})",
+            hold_visit_id=hold_id,
+            event_kind=EV_LOST_TICKET,
+            actor=actor,
+            reason=why,
+        )

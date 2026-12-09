@@ -1,7 +1,8 @@
 export type CustomerBadgeKind =
   | "MONTHLY_VALID"
   | "VISITOR"
-  | "MONTHLY_EXPIRED";
+  | "MONTHLY_EXPIRED"
+  | "UNKNOWN";
 
 export type GuardScenarioId = "monthly_valid" | "visitor" | "mismatch";
 
@@ -42,6 +43,8 @@ export interface ParkedLookupVehicle {
   durationText: string;
   parkingFee: number;
   customerKind: CustomerBadgeKind;
+  /** id lượt vào trong SQLite (chỉ có khi dùng dữ liệu thật) */
+  inVisitId?: number;
 }
 
 export interface GuardAuditEvent {

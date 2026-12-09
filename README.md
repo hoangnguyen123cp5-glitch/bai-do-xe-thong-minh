@@ -104,6 +104,32 @@ cd "C:\Users\hoang\Desktop\Bãi đỗ xe"
 
 Sau đó mở trình duyệt truy cập **`http://127.0.0.1:8080`** (hoặc địa chỉ `http://<IP-LAN>:8080` in trên terminal để mở từ điện thoại cùng Wi-Fi). Khi nối mạch USB–RS-485 thật, thêm `--port COM4` (hoặc `--port /dev/ttyUSB0` trên Pi 3B).
 
+### Cổng ra chế độ LAI và màn hình bảo vệ `/guard`
+
+- Xe ra **khớp lượt vào** (khách lượt hoặc vé tháng còn hạn): hệ thống tự mở barie cổng ra, ghi phí của lượt vào bảng `visits` (cột `fee`, `customer_kind`, `link_visit_id`).
+- Xe ra **không khớp** (không có lượt vào, thẻ RFID và biển số lệch nhau, vé tháng hết hạn): barie **giữ đóng**, tạo lượt `EXIT_HOLD`, LED cổng ra hiện *CHỜ KIỂM TRA*; bảo vệ quyết định trên `/guard` (Enter = cho qua, Esc = từ chối, F2 = sửa biển, F4 = mất thẻ / mở thủ công có lý do).
+- Muốn khách lượt phải chờ bảo vệ xác nhận đã thu tiền: đặt `hold_for_payment = 1` qua `POST /api/tariff`.
+- Bảng giá mặc định trong `bang_gia.py` (**giá trị DEMO, cần chốt lại**): 5.000 đ cho 120 phút đầu, 3.000 đ mỗi giờ tiếp theo, miễn phí nếu ra trong 5 phút, phạt mất thẻ 50.000 đ.
+- Mọi thao tác của bảo vệ và việc kết ca được lưu trong SQLite (bảng `events`, `shifts`); trang `/admin` sẽ đọc từ các bảng này.
+
+| Phương thức | Endpoint | Việc |
+|---|---|---|
+| GET | `/api/guard?actor=<tên>` | Xe đang ở cổng ra, lượt chờ, 5 lượt gần nhất, xe trong bãi, bảng giá, ca đang mở |
+| POST | `/api/guard/approve` · `/reject` · `/correct-plate` | Duyệt / từ chối / sửa biển cho lượt đang bị giữ |
+| POST | `/api/guard/manual-open` · `/lost-ticket` | Mở thủ công (bắt buộc lý do) · xử lý mất thẻ (bắt buộc giấy tờ đối chiếu) |
+| POST | `/api/shift/open` · `/api/shift/close` | Mở ca · kết ca và đối soát tiền mặt |
+| GET/POST | `/api/tariff`, `/api/monthly-pass(es)`, GET `/api/events`, `/api/shifts` | Bảng giá, vé tháng, nhật ký, lịch sử ca |
+| GET | `/api/snapshot/<visit_id>.jpg` | Ảnh khung hình lưu khi camera gửi biển số của lượt đó |
+
+Khi máy chủ không chạy, `/guard` báo **mất kết nối** và không giả vờ điều khiển barie; nút *Chế độ DEMO* ở chân trang chỉ để xem thử giao diện bằng dữ liệu mẫu.
+
+Sau khi sửa giao diện React, build lại rồi commit cả `parkhub-web/dist/`:
+
+```powershell
+cd parkhub-web
+npm run build
+```
+
 ## Bàn điều hành trực quan cho bảo vệ (Tkinter)
 
 Mở giao diện điều hành trực quan ở chế độ **TEST mô phỏng** (không cần cắm mạch RS-485 hay webcam vẫn thử được đầy đủ sơ đồ 6 ô, mũi tên dẫn đường, 2 bảng LED, đọc ảnh biển mẫu/ảnh chọn từ máy và xử lý ngoại lệ):

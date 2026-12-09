@@ -208,11 +208,17 @@ export function MismatchAlertBanner({
 /* 3. MODAL MẤT VÉ / MỞ BARRIER THỦ CÔNG (F4) */
 export function IncidentAndLostTicketModal({
   initialTab = "lost_ticket",
+  parkedVehicles = PARKED_VEHICLES_FOR_LOST_TICKET,
+  lostTicketPenalty = LOST_TICKET_PENALTY_VND,
   onResolveLostTicket,
   onManualOpenBarrier,
   onClose,
 }: {
   initialTab?: "lost_ticket" | "manual_open";
+  /** Danh sách xe đang trong bãi (dữ liệu thật từ /api/guard); mặc định là dữ liệu DEMO */
+  parkedVehicles?: ParkedLookupVehicle[];
+  /** Phạt mất thẻ theo bảng giá hiện hành */
+  lostTicketPenalty?: number;
   onResolveLostTicket: (
     vehicle: ParkedLookupVehicle,
     totalFee: number,
@@ -224,21 +230,21 @@ export function IncidentAndLostTicketModal({
   const [tab, setTab] = React.useState<"lost_ticket" | "manual_open">(initialTab);
   const [query, setQuery] = React.useState("");
   const [selectedVehicle, setSelectedVehicle] =
-    React.useState<ParkedLookupVehicle>(PARKED_VEHICLES_FOR_LOST_TICKET[0]);
+    React.useState<ParkedLookupVehicle | null>(parkedVehicles[0] ?? null);
   const [identityDoc, setIdentityDoc] = React.useState("");
 
   const [selectedReason, setSelectedReason] = React.useState<string>("");
   const [manualNote, setManualNote] = React.useState("");
 
   const cleanQ = query.replace(/[^A-Z0-9]/gi, "").toUpperCase();
-  const matches = PARKED_VEHICLES_FOR_LOST_TICKET.filter(
+  const matches = parkedVehicles.filter(
     (item) =>
       !cleanQ ||
       item.plateClean.includes(cleanQ) ||
       item.slotCode.toUpperCase().includes(cleanQ)
   );
 
-  const totalLostFee = selectedVehicle.parkingFee + LOST_TICKET_PENALTY_VND;
+  const totalLostFee = (selectedVehicle?.parkingFee ?? 0) + lostTicketPenalty;
 
   return (
     <div
@@ -308,9 +314,16 @@ export function IncidentAndLostTicketModal({
               />
             </div>
 
+            {matches.length === 0 && (
+              <p className="rounded-[8px] border border-[#ECE6E8] bg-[#FAF7F8] px-4 py-3 text-[18px] text-[#6B6266]">
+                {parkedVehicles.length === 0
+                  ? "Không có xe nào đang trong bãi."
+                  : "Không tìm thấy xe khớp với biển số đã nhập."}
+              </p>
+            )}
             <div className="grid max-h-[176px] grid-cols-1 gap-2 overflow-y-auto sm:grid-cols-2">
               {matches.map((veh) => {
-                const active = veh.plateClean === selectedVehicle.plateClean;
+                const active = veh.plateClean === selectedVehicle?.plateClean;
                 return (
                   <button
                     key={veh.plateClean}
@@ -342,15 +355,15 @@ export function IncidentAndLostTicketModal({
             <div className="rounded-[8px] border border-[#CFC5C9] bg-[#FAF7F8] p-4">
               <div className="flex flex-wrap items-center justify-between gap-2 text-[18px]">
                 <span>
-                  Phí đỗ xe ({selectedVehicle.durationText}):{" "}
+                  Phí đỗ xe ({selectedVehicle?.durationText ?? "chưa chọn xe"}):{" "}
                   <strong className="tnum">
-                    {formatCurrencyVnd(selectedVehicle.parkingFee)}
+                    {formatCurrencyVnd(selectedVehicle?.parkingFee ?? 0)}
                   </strong>
                 </span>
                 <span>
                   Phụ thu mất thẻ RFID quy định:{" "}
                   <strong className="tnum text-[#D97706]">
-                    +{formatCurrencyVnd(LOST_TICKET_PENALTY_VND)}
+                    +{formatCurrencyVnd(lostTicketPenalty)}
                   </strong>
                 </span>
               </div>
@@ -391,8 +404,9 @@ export function IncidentAndLostTicketModal({
               </button>
               <button
                 type="button"
-                disabled={!identityDoc.trim()}
+                disabled={!identityDoc.trim() || !selectedVehicle}
                 onClick={() =>
+                  selectedVehicle &&
                   onResolveLostTicket(
                     selectedVehicle,
                     totalLostFee,

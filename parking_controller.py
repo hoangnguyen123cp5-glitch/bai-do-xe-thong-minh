@@ -408,6 +408,66 @@ class ParkingStore:
         ).fetchall()
         return [self._row_to_visit(r) for r in rows]
 
+    # ---------- Tra cứu & thống kê cho trang Quản lý ----------
+    def search_visits(
+        self,
+        *,
+        query: str = "",
+        direction: str = "",
+        state: str = "",
+        ts_from: float | None = None,
+        ts_to: float | None = None,
+        limit: int = 200,
+    ) -> list[VisitRecord]:
+        conds, params = [], []
+        if query:
+            conds.append("(plate LIKE ? OR rfid_uid LIKE ?)")
+            like = f"%{query}%"
+            params += [like, like]
+        if direction in ("IN", "OUT"):
+            conds.append("direction = ?")
+            params.append(direction)
+        if state:
+            conds.append("state = ?")
+            params.append(state)
+        if ts_from is not None:
+            conds.append("created_at >= ?")
+            params.append(ts_from)
+        if ts_to is not None:
+            conds.append("created_at < ?")
+            params.append(ts_to)
+        where = f"WHERE {' AND '.join(conds)}" if conds else ""
+        rows = self._conn.execute(
+            f"SELECT * FROM visits {where} ORDER BY visit_id DESC LIMIT ?",
+            (*params, limit),
+        ).fetchall()
+        return [self._row_to_visit(r) for r in rows]
+
+    def entry_times_between(self, ts_from: float, ts_to: float) -> list[float]:
+        rows = self._conn.execute(
+            "SELECT entry_time FROM visits WHERE direction = 'IN' AND entry_time >= ? AND entry_time < ?",
+            (ts_from, ts_to),
+        ).fetchall()
+        return [float(r["entry_time"]) for r in rows]
+
+    def exits_between(self, ts_from: float, ts_to: float) -> list[tuple[float, int]]:
+        rows = self._conn.execute(
+            "SELECT exit_time, fee FROM visits WHERE direction = 'OUT' AND state = ? AND exit_time >= ? AND exit_time < ?",
+            (VISIT_EXITED, ts_from, ts_to),
+        ).fetchall()
+        return [(float(r["exit_time"]), int(r["fee"] or 0)) for r in rows]
+
+    def event_counts_between(self, ts_from: float, ts_to: float) -> dict[str, int]:
+        rows = self._conn.execute(
+            "SELECT kind, COUNT(*) AS n FROM events WHERE ts >= ? AND ts < ? GROUP BY kind",
+            (ts_from, ts_to),
+        ).fetchall()
+        return {str(r["kind"]): int(r["n"]) for r in rows}
+
+    def list_open_shifts(self) -> list[dict]:
+        rows = self._conn.execute("SELECT * FROM shifts WHERE closed_at IS NULL ORDER BY shift_id DESC").fetchall()
+        return [dict(r) for r in rows]
+
     # ---------- Cấu hình giá ----------
     def get_tariff(self) -> dict[str, int]:
         tariff = dict(DEFAULT_TARIFF)
@@ -462,6 +522,15 @@ class ParkingStore:
                 (plate, uid, owner, valid_until),
             )
             return int(cur.lastrowid)
+
+    def revoke_monthly_pass(self, pass_id: int, ts: float) -> None:
+        with self.transaction() as conn:
+            cur = conn.execute(
+                "UPDATE monthly_passes SET valid_until = MIN(valid_until, ?) WHERE pass_id = ?",
+                (ts, pass_id),
+            )
+            if cur.rowcount == 0:
+                raise ValueError(f"Không tìm thấy vé tháng #{pass_id}")
 
     def list_monthly_passes(self) -> list[dict]:
         rows = self._conn.execute("SELECT * FROM monthly_passes ORDER BY valid_until DESC").fetchall()

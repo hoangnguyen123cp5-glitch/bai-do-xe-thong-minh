@@ -5,7 +5,7 @@ from __future__ import annotations
 import argparse
 import base64
 from concurrent.futures import Future, ThreadPoolExecutor
-from datetime import datetime
+from datetime import datetime, timedelta
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
@@ -70,6 +70,14 @@ WEB_DIR = PROJECT_DIR / "web_ui"
 REACT_DIST_DIR = PROJECT_DIR / "parkhub-web" / "dist"
 SAMPLE_IMAGE = PROJECT_DIR / "bien_mau.png"
 DEFAULT_SNAPSHOT_DIR = PROJECT_DIR / "snapshots"
+TARIFF_LABELS = {
+    "base_fee": "phí block đầu (đ)",
+    "base_minutes": "độ dài block đầu (phút)",
+    "per_hour_fee": "phí mỗi giờ (đ)",
+    "grace_minutes": "miễn phí trong (phút)",
+    "lost_ticket_fee": "phạt mất thẻ (đ)",
+    "hold_for_payment": "chờ thu phí (0/1)",
+}
 _HOLD_CODE_RE = re.compile(r"^\[([A-Z_]+)\]\s*")
 
 GATE_STATE_NAMES = {
@@ -182,6 +190,8 @@ class ParkingWebApp:
         self._frame_seq = 0
         snap_dir = getattr(args, "snapshot_dir", None)
         self.snapshot_dir = Path(snap_dir) if snap_dir else DEFAULT_SNAPSHOT_DIR
+        # Mật khẩu cho các thao tác ghi của trang Quản lý (bảng giá, vé tháng). Bỏ trống = không khóa.
+        self.admin_password = str(getattr(args, "admin_password", "") or "")
 
         reconciled = self.controller.reconcile_startup()
         self.controller.poll_once()
@@ -258,6 +268,14 @@ class ParkingWebApp:
             for stale_id in list(self._sim_park_due):
                 if stale_id not in passing_ids:
                     self._sim_park_due.pop(stale_id, None)
+            # Xe của lượt đã ra khỏi bãi thì rời ô: nhả cảm biến ô mô phỏng (không đụng ô bật tay "xe lạ").
+            for sid, st in self.store.list_slot_states().items():
+                smask = SLOTS[sid].mask
+                if st.active_visit_id is None or not (self.sim_u1.occupied_mask & smask):
+                    continue
+                gone = self.store.get_visit(st.active_visit_id)
+                if gone is not None and gone.exit_time is not None:
+                    self.sim_u1.set_slot_sensors(self.sim_u1.occupied_mask & ~smask, self.sim_u1.valid_mask)
 
     def _poll_loop(self) -> None:
         while not self.stop_event.wait(self.args.poll_interval):
@@ -856,6 +874,103 @@ class ParkingWebApp:
                 "events": self.store.list_events(limit=15),
             }
 
+    # ===================== API TRANG QUẢN LÝ (/admin) =====================
+    def check_admin(self, supplied: str) -> None:
+        if self.admin_password and supplied != self.admin_password:
+            raise PermissionError("Sai hoặc thiếu mật khẩu quản lý")
+
+    @staticmethod
+    def _day_bounds(date_str: str) -> tuple[datetime, float, float]:
+        day = datetime.strptime(date_str, "%Y-%m-%d") if date_str else datetime.now()
+        start = day.replace(hour=0, minute=0, second=0, microsecond=0)
+        end = start + timedelta(days=1)
+        return start, start.timestamp(), end.timestamp()
+
+    def get_admin_summary(self, date_str: str = "") -> dict:
+        day, t0, t1 = self._day_bounds(date_str)
+        state = self.get_state()
+        with self.lock:
+            entries = self.store.entry_times_between(t0, t1)
+            exits = self.store.exits_between(t0, t1)
+            hourly = [{"hour": h, "entries": 0, "exits": 0} for h in range(24)]
+            for ts in entries:
+                hourly[datetime.fromtimestamp(ts).hour]["entries"] += 1
+            for ts, _ in exits:
+                hourly[datetime.fromtimestamp(ts).hour]["exits"] += 1
+            wall_now = time.time()
+            holds = [self._exit_view(v, wall_now) for v in self.store.list_exit_holds()]
+            open_shifts = []
+            for row in self.store.list_open_shifts():
+                count, cash = self.store.shift_totals(float(row["opened_at"]), wall_now)
+                open_shifts.append({**row, "vehicle_count": count, "system_cash": cash})
+            recent_shifts = self.store.list_shifts(limit=30)
+            return {
+                "ok": True,
+                "date": day.strftime("%Y-%m-%d"),
+                "is_simulated": state["is_simulated"],
+                "bus_label": state["bus_label"],
+                "admin_protected": bool(self.admin_password),
+                "available_count": state["available_count"],
+                "occupied_count": state["occupied_count"],
+                "reserved_count": state["reserved_count"],
+                "slots": state["slots"],
+                "gates": state["gates"],
+                "entries_today": len(entries),
+                "exits_today": len(exits),
+                "revenue_today": sum(fee for _, fee in exits),
+                "hourly": hourly,
+                "event_counts": self.store.event_counts_between(t0, t1),
+                "holds": holds,
+                "open_shifts": open_shifts,
+                "shifts_with_discrepancy": sum(
+                    1 for s in recent_shifts if s["discrepancy"] not in (None, 0)
+                ),
+                "recent_events": self.store.list_events(limit=10),
+                "tariff": self.store.get_tariff(),
+            }
+
+    def search_visits(self, query: dict) -> dict:
+        ts_from = ts_to = None
+        if query.get("date"):
+            _, ts_from, ts_to = self._day_bounds(query["date"])
+        q = re.sub(r"[^A-Z0-9-]", "", str(query.get("q", "")).upper())
+        with self.lock:
+            rows = self.store.search_visits(
+                query=q,
+                direction=str(query.get("direction", "")).upper(),
+                state=str(query.get("state", "")).upper(),
+                ts_from=ts_from,
+                ts_to=ts_to,
+                limit=min(500, int(query.get("limit", "200") or 200)),
+            )
+            out = []
+            for v in rows:
+                out.append({
+                    "visit_id": v.visit_id,
+                    "direction": v.direction,
+                    "plate": v.plate,
+                    "rfid_uid": v.rfid_uid,
+                    "slot_name": SLOTS[v.slot_id].name if v.slot_id in SLOTS else "",
+                    "state": v.state,
+                    "created_at": v.created_at,
+                    "entry_time": v.entry_time,
+                    "exit_time": v.exit_time,
+                    "fee": v.fee,
+                    "customer_kind": v.customer_kind,
+                    "link_visit_id": v.link_visit_id,
+                    "note": v.note,
+                })
+            return {"ok": True, "visits": out}
+
+    def api_revoke_monthly_pass(self, pass_id: int, actor: str) -> dict:
+        with self.lock:
+            now = time.time()
+            self.store.revoke_monthly_pass(pass_id, now)
+            from parking_controller import EV_TARIFF_CHANGE
+
+            self.store.add_event(EV_TARIFF_CHANGE, ts=now, actor=actor, reason=f"Thu hồi vé tháng #{pass_id}")
+            return {"ok": True, "message": f"Đã thu hồi vé tháng #{pass_id}."}
+
     def _after_guard_action(self, text: str, level: str = "info") -> None:
         self.controller.poll_once()
         self._flush_ctrl_events()
@@ -926,16 +1041,25 @@ class ParkingWebApp:
                     EV_TARIFF_CHANGE,
                     ts=time.time(),
                     actor=actor,
-                    reason="; ".join(f"{k}: {a} -> {b}" for k, (a, b) in changed.items()),
+                    reason="Đổi bảng giá: " + "; ".join(f"{TARIFF_LABELS.get(k, k)} {a} → {b}" for k, (a, b) in changed.items()),
                 )
             return {"ok": True, "tariff": after}
 
-    def api_add_monthly_pass(self, plate: str, rfid_uid: str, owner: str, valid_days: int) -> dict:
+    def api_add_monthly_pass(self, plate: str, rfid_uid: str, owner: str, valid_days: int, actor: str = "") -> dict:
         cleaned = re.sub(r"[^A-Z0-9]", "", plate.upper())
         if valid_days <= 0:
             raise ValueError("Số ngày hiệu lực phải lớn hơn 0")
         with self.lock:
             pass_id = self.store.add_monthly_pass(cleaned, rfid_uid, owner, time.time() + valid_days * 86400)
+            from parking_controller import EV_TARIFF_CHANGE
+
+            self.store.add_event(
+                EV_TARIFF_CHANGE,
+                ts=time.time(),
+                actor=actor,
+                plate=cleaned,
+                reason=f"Thêm vé tháng #{pass_id} ({owner or 'không tên'}, {valid_days} ngày)",
+            )
             return {"ok": True, "pass_id": pass_id}
 
     def close(self) -> None:
@@ -996,6 +1120,12 @@ def make_handler(app: ParkingWebApp):
                 return
             if path == "/api/guard":
                 self._send_json(app.get_guard_state(query.get("actor", "")))
+                return
+            if path == "/api/admin/summary":
+                self._send_json(app.get_admin_summary(query.get("date", "")))
+                return
+            if path == "/api/visits":
+                self._send_json(app.search_visits(query))
                 return
             if path == "/api/events":
                 with app.lock:
@@ -1166,18 +1296,26 @@ def make_handler(app: ParkingWebApp):
                         )
                     )
                 elif path == "/api/tariff":
+                    app.check_admin(self.headers.get("X-Admin-Password", ""))
                     self._send_json(app.api_set_tariff(dict(body.get("tariff", {})), str(body.get("actor", ""))))
+                elif path == "/api/monthly-pass/revoke":
+                    app.check_admin(self.headers.get("X-Admin-Password", ""))
+                    self._send_json(app.api_revoke_monthly_pass(int(body["pass_id"]), str(body.get("actor", ""))))
                 elif path == "/api/monthly-pass":
+                    app.check_admin(self.headers.get("X-Admin-Password", ""))
                     self._send_json(
                         app.api_add_monthly_pass(
                             str(body.get("plate", "")),
                             str(body.get("rfid_uid", "")),
                             str(body.get("owner", "")),
                             int(body.get("valid_days", 30)),
+                            str(body.get("actor", "")),
                         )
                     )
                 else:
                     self._send_json({"ok": False, "message": f"Không hỗ trợ endpoint {path}"}, HTTPStatus.NOT_FOUND)
+            except PermissionError as exc:
+                self._send_json({"ok": False, "message": str(exc)}, HTTPStatus.FORBIDDEN)
             except (KeyError, ValueError, TypeError, json.JSONDecodeError) as exc:
                 self._send_json({"ok": False, "message": f"Yêu cầu không hợp lệ: {exc}"}, HTTPStatus.BAD_REQUEST)
             except RuntimeError as exc:
@@ -1198,6 +1336,11 @@ def main() -> None:
     parser.add_argument("--port", help="Cổng USB–RS-485 thật (ví dụ COM4 hoặc /dev/ttyUSB0). Bỏ trống để chạy TEST mô phỏng.")
     parser.add_argument("--db", type=Path, default=Path("bai_do_xe.sqlite3"), help="Tệp CSDL SQLite")
     parser.add_argument("--snapshot-dir", type=Path, default=DEFAULT_SNAPSHOT_DIR, help="Thư mục lưu ảnh lượt xe vào/ra")
+    parser.add_argument(
+        "--admin-password",
+        default=os.environ.get("PARKHUB_ADMIN_PASSWORD", ""),
+        help="Mật khẩu cho thao tác ghi của trang Quản lý (bảng giá, vé tháng). Bỏ trống = không khóa.",
+    )
     parser.add_argument("--slot-mode", choices=("auto", "software", "esp32"), default="auto")
     parser.add_argument("--auth-mode", choices=("either", "combined"), default="either")
     parser.add_argument("--baud", type=int, default=19200)

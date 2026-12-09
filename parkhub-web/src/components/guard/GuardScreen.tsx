@@ -164,7 +164,15 @@ function recentFromLive(item: GuardExitView): LaneRecentPass {
     plate: formatPlateVn(item.plate),
     customerLabel: rejected ? "Từ chối / tự hủy" : item.badge_text,
     feeCollected: rejected ? 0 : item.fee,
-    outcome: rejected ? "REJECT" : lost ? "LOST_TICKET" : manual ? "MANUAL" : "PASS",
+    outcome: rejected
+      ? "REJECT"
+      : item.state === "EXIT_OPENING"
+      ? "OPENING"
+      : lost
+      ? "LOST_TICKET"
+      : manual
+      ? "MANUAL"
+      : "PASS",
     synced: true,
   };
 }
@@ -545,6 +553,8 @@ export function GuardScreen({ session, onLogout }: GuardScreenProps) {
                       >
                         {item.outcome === "REJECT"
                           ? "Từ chối"
+                          : item.outcome === "OPENING"
+                          ? "Đang mở cổng"
                           : item.outcome === "MANUAL"
                           ? "Mở thủ công"
                           : item.outcome === "LOST_TICKET"
@@ -619,10 +629,10 @@ export function GuardScreen({ session, onLogout }: GuardScreenProps) {
 
             <div className="rounded-[8px] border-2 border-[#1F1A1C] bg-[#FFFFFF] px-4 py-3">
               <p className="text-[18px] font-bold uppercase text-[#6B6266]">
-                {view.holdVisitId !== null || demoMode ? "PHÍ PHẢI THU" : "PHÍ LƯỢT VỪA QUA"}
+                {view.holdVisitId !== null || demoMode || !view.hasVehicle ? "PHÍ PHẢI THU" : "PHÍ LƯỢT VỪA QUA"}
               </p>
               <p className="tnum mt-1 font-mono text-[52px] font-bold leading-none text-[#1F1A1C] xl:text-[60px]">
-                {formatCurrencyVnd(view.feeDue)}
+                {view.hasVehicle ? formatCurrencyVnd(view.feeDue) : "—"}
               </p>
             </div>
 

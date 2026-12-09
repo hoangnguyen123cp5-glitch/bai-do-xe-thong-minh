@@ -30,7 +30,7 @@ export interface LaneRecentPass {
   plate: string;
   customerLabel: string;
   feeCollected: number;
-  outcome: "PASS" | "REJECT" | "MANUAL" | "LOST_TICKET";
+  outcome: "PASS" | "REJECT" | "MANUAL" | "LOST_TICKET" | "OPENING";
   synced: boolean;
 }
 

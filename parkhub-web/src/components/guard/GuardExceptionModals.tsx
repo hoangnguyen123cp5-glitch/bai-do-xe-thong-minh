@@ -310,7 +310,7 @@ export function IncidentAndLostTicketModal({
                 value={query}
                 onChange={(e) => setQuery(e.target.value.toUpperCase())}
                 placeholder="Nhập biển số xe cần tra cứu (VD: 30A12345)..."
-                className="min-h-[56px] w-full rounded-[8px] border-2 border-[#CFC5C9] bg-[#FAF7F8] pl-11 pr-4 font-mono text-[20px] font-bold uppercase text-[#1F1A1C]"
+                className="min-h-[56px] w-full rounded-[8px] border-2 border-[#CFC5C9] bg-[#FAF7F8] pl-11 pr-4 font-mono text-[20px] font-bold text-[#1F1A1C]"
               />
             </div>
 

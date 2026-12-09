@@ -674,7 +674,7 @@ class ModbusParkingTests(unittest.TestCase):
             server.server_close()
             app.close()
 
-    def _start_web(self, classic_ui: bool):
+    def _start_web(self, classic_ui: bool, admin_password: str = ""):
         from http.server import ThreadingHTTPServer
         import tempfile
         import threading
@@ -686,7 +686,7 @@ class ModbusParkingTests(unittest.TestCase):
             port=None, db=":memory:", slot_mode="auto", auth_mode="either", baud=19200,
             serial_timeout=0.18, poll_interval=0.05, parking_timeout=45.0, camera=0, interval=0.40,
             threads=1, conf=0.35, ocr_conf=0.40, width=640, height=480,
-            classic_ui=classic_ui, snapshot_dir=tmp,
+            classic_ui=classic_ui, snapshot_dir=tmp, admin_password=admin_password,
         )
         app = ParkingWebApp(args)
         server = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(app))
@@ -700,7 +700,7 @@ class ModbusParkingTests(unittest.TestCase):
         return app, f"http://127.0.0.1:{server.server_address[1]}", stop
 
     @staticmethod
-    def _http(base: str, path: str, payload: dict | None = None) -> tuple[int, dict]:
+    def _http(base: str, path: str, payload: dict | None = None, headers: dict | None = None) -> tuple[int, dict]:
         import json
         from urllib.error import HTTPError
         from urllib.request import Request, urlopen
@@ -708,7 +708,7 @@ class ModbusParkingTests(unittest.TestCase):
         req = Request(
             f"{base}{path}",
             data=json.dumps(payload).encode("utf-8") if payload is not None else None,
-            headers={"Content-Type": "application/json"},
+            headers={"Content-Type": "application/json", **(headers or {})},
             method="POST" if payload is not None else "GET",
         )
         try:
@@ -795,6 +795,52 @@ class ModbusParkingTests(unittest.TestCase):
             with self.assertRaises(HTTPError) as ctx:
                 urlopen(f"{base}/api/snapshot/999.jpg")
             self.assertEqual(ctx.exception.code, 404)
+        finally:
+            stop()
+
+    def test_admin_summary_visit_search_and_password(self) -> None:
+        app, base, stop = self._start_web(classic_ui=True, admin_password="ql123")
+        try:
+            code, ent = self._http(base, "/api/entry", {"plate": "30A12345"})
+            self.assertTrue(ent["ok"], ent)
+            for _ in range(200):
+                _, st = self._http(base, "/api/guard")
+                if any(p["plate"] == "30A12345" for p in st["parked"]):
+                    break
+                time.sleep(0.05)
+            self._wait_exit_idle(base)
+            _, out = self._http(base, "/api/exit", {"plate": "30A12345"})
+            self.assertTrue(out["ok"], out)
+            self._wait_exit_idle(base)
+            for _ in range(100):
+                _, summ = self._http(base, "/api/admin/summary")
+                if summ["exits_today"] >= 1:
+                    break
+                time.sleep(0.05)
+            self.assertEqual((summ["entries_today"], summ["exits_today"]), (1, 1))
+            self.assertEqual(sum(h["entries"] for h in summ["hourly"]), 1)
+            self.assertEqual(len(summ["slots"]), 6)
+            self.assertTrue(summ["admin_protected"])
+
+            _, found = self._http(base, "/api/visits?q=30A&direction=IN")
+            self.assertEqual([v["plate"] for v in found["visits"]], ["30A12345"])
+            _, none = self._http(base, "/api/visits?date=2001-01-01")
+            self.assertEqual(none["visits"], [])
+
+            # Thao tác ghi của quản lý cần mật khẩu khi máy chủ được cấu hình --admin-password
+            code, _ = self._http(base, "/api/tariff", {"tariff": {"base_fee": 7000}})
+            self.assertEqual(code, 403)
+            code, tar = self._http(base, "/api/tariff", {"tariff": {"base_fee": 7000}}, {"X-Admin-Password": "ql123"})
+            self.assertEqual((code, tar["tariff"]["base_fee"]), (200, 7000))
+            code, mp = self._http(
+                base, "/api/monthly-pass", {"plate": "30G-555.55", "owner": "Trần C", "valid_days": 30}, {"X-Admin-Password": "ql123"}
+            )
+            self.assertEqual(code, 200)
+            code, _ = self._http(base, "/api/monthly-pass/revoke", {"pass_id": mp["pass_id"]}, {"X-Admin-Password": "ql123"})
+            self.assertEqual(code, 200)
+            _, passes = self._http(base, "/api/monthly-passes")
+            self.assertEqual(passes["passes"][0]["plate"], "30G55555")
+            self.assertLessEqual(passes["passes"][0]["valid_until"], time.time())
         finally:
             stop()
 
